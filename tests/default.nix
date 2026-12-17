@@ -1419,8 +1419,9 @@ in
         emitRequirement com.example.keyed stale.req "$(certificateHash ${otherIdentity})"
         emitRequirement tool tool.req "$(certificateHash ${identity})"
         schema='create table access (service text, client text, client_type integer, auth_value integer, csreq blob);'
-        # System services are decided by the system database alone, per-user
-        # ones by the user's: a grant in the wrong one does not count.
+        # Either database can hold any service, and a grant in either counts:
+        # ScreenCapture here is granted only in the user's, Camera only in the
+        # system's.
         sqlite3 system.db "$schema
           insert into access values ('kTCCServiceSystemPolicyAllFiles', 'com.example.keyed', 0, 2, readfile('app.req'));
           insert into access values ('kTCCServiceAccessibility', 'com.example.keyed', 0, 2, readfile('stale.req'));
@@ -1439,7 +1440,7 @@ in
               applications: "\($top)/apps",
               apps: [{manifest: $manifest, dest: "unused", permissions: (if $declared then [
                 "kTCCServiceSystemPolicyAllFiles", "kTCCServiceAccessibility", "kTCCServiceScreenCapture",
-                "kTCCServiceCalendar", "kTCCServiceCamera"
+                "kTCCServiceCalendar", "kTCCServiceCamera", "kTCCServiceMicrophone"
               ] else [] end)}],
               programs: [{name: "tool", source: $source, path: "\($top)/libexec/tool", permissions: (if $declared then [
                 "kTCCServiceListenEvent", "kTCCServiceAccessibility"
@@ -1459,26 +1460,35 @@ in
         plan true
         check "both readable" <<EOF
         warning: app-identity: Keyed.app does not have Accessibility; grant it to $top/apps/Keyed.app
-        warning: app-identity: Keyed.app does not have Camera; grant it to $top/apps/Keyed.app
-        warning: app-identity: Keyed.app does not have ScreenCapture; grant it to $top/apps/Keyed.app
+        warning: app-identity: Keyed.app does not have Microphone; grant it to $top/apps/Keyed.app
         warning: app-identity: tool does not have Accessibility; grant it to $top/libexec/tool
         EOF
 
-        # macOS 27: no per-user database where it used to be. The system
-        # services are still checked.
+        # macOS 27: the per-user database is gone from the user's Library. The
+        # system database still decides the services it holds; anything else
+        # not granted there is unchecked.
         mv user.db user.db.away
         check "no user database" <<EOF
         warning: app-identity: Keyed.app does not have Accessibility; grant it to $top/apps/Keyed.app
         warning: app-identity: Keyed.app does not have ScreenCapture; grant it to $top/apps/Keyed.app
         warning: app-identity: tool does not have Accessibility; grant it to $top/libexec/tool
-        warning: app-identity: this macOS keeps per-user permissions where they cannot be read, so these are unchecked: Calendar for Keyed.app, Camera for Keyed.app
+        warning: app-identity: macOS 27 moved the per-user TCC database where it cannot be read, so these are unchecked: Calendar for Keyed.app, Microphone for Keyed.app
         EOF
         mv user.db.away user.db
 
+        chmod 000 user.db
+        check "user database unreadable" <<EOF
+        warning: app-identity: Keyed.app does not have Accessibility; grant it to $top/apps/Keyed.app
+        warning: app-identity: Keyed.app does not have ScreenCapture; grant it to $top/apps/Keyed.app
+        warning: app-identity: tool does not have Accessibility; grant it to $top/libexec/tool
+        warning: app-identity: cannot read the TCC database, so these are unchecked: Calendar for Keyed.app, Microphone for Keyed.app;
+        warning: app-identity: the process running the switch needs Full Disk Access to check them
+        EOF
+        chmod 644 user.db
+
         chmod 000 system.db
         check "system database unreadable" <<EOF
-        warning: app-identity: Keyed.app does not have Camera; grant it to $top/apps/Keyed.app
-        warning: app-identity: cannot read the TCC database, so these are unchecked: SystemPolicyAllFiles for Keyed.app, Accessibility for Keyed.app, ScreenCapture for Keyed.app, ListenEvent for tool, Accessibility for tool;
+        warning: app-identity: cannot read the TCC database, so these are unchecked: SystemPolicyAllFiles for Keyed.app, Accessibility for Keyed.app, ScreenCapture for Keyed.app, Calendar for Keyed.app, Camera for Keyed.app, Microphone for Keyed.app, ListenEvent for tool, Accessibility for tool;
         warning: app-identity: the process running the switch needs Full Disk Access to check them
         EOF
         chmod 644 system.db

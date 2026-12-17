@@ -17,21 +17,22 @@ CSREQ=${CSREQ-/usr/bin/csreq}
 applications=$(jq -r .applications "$plan")
 systemDb=${TCC_SYSTEM_DB-/Library/Application Support/com.apple.TCC/TCC.db}
 # Up to macOS 26 the per-user database is in the user's Library, readable with
-# Full Disk Access. macOS 27 keeps it in a protected system container that
-# nothing outside tccd can read.
+# Full Disk Access. macOS 27 moved it into a protected system container, which
+# is reported to be readable only from Recovery.
 if [ -z "${TCC_USER_DB+set}" ]; then
   user=$(jq -r '.primaryUser // empty' "$plan")
   home=$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //')
   TCC_USER_DB=$home/Library/Application\ Support/com.apple.TCC/TCC.db
 fi
 
-# Services macOS keeps in the system database, which therefore decides them on
-# its own. Every other service is kept per user.
+# Which database holds a service has moved between releases, so both are
+# asked, and a grant in either counts. These services are kept in the system
+# database (on macOS 27 as before), so when the per-user one cannot be read,
+# the system one alone still decides them.
 systemService() {
   case $1 in
-  kTCCServiceAccessibility | kTCCServiceListenEvent | kTCCServicePostEvent | kTCCServiceScreenCapture | \
-    kTCCServiceSystemPolicyAllFiles | kTCCServiceSystemPolicySysAdminFiles | kTCCServiceDeveloperTool | \
-    kTCCServiceEndpointSecurityClient) return 0 ;;
+  kTCCServiceAccessibility | kTCCServiceListenEvent | kTCCServiceScreenCapture | \
+    kTCCServiceSystemPolicyAllFiles | kTCCServiceDeveloperTool) return 0 ;;
   *) return 1 ;;
   esac
 }
@@ -53,18 +54,9 @@ lookup() {
     2>/dev/null
 }
 
-# 0 granted, 1 not granted, 2 the database cannot be read, 3 the database
-# cannot be read on this macOS.
-granted() {
-  local service=$1 client=$2 type=$3 path=$4 db rows auth hex requirement
-  if systemService "$service"; then
-    db=$systemDb
-  elif [ -e "$TCC_USER_DB" ]; then
-    db=$TCC_USER_DB
-  else
-    return 3
-  fi
-  rows=$(lookup "$db" "$service" "$client" "$type") || return 2
+# Whether rows from lookup grant the service to the code at path.
+grants() {
+  local rows=$1 path=$2 auth hex requirement
   while read -r auth hex; do
     # 2 allowed, 3 limited
     [ "$auth" = 2 ] || [ "$auth" = 3 ] || continue
@@ -75,6 +67,24 @@ granted() {
     "$CODESIGN" --verify -R="$requirement" "$path" &>/dev/null && return 0
   done <<<"$rows"
   return 1
+}
+
+# 0 granted, 1 not granted, 2 a database cannot be read, 3 the per-user
+# database is not where it can be read.
+granted() {
+  local service=$1 client=$2 type=$3 path=$4 rows
+  rows=$(lookup "$systemDb" "$service" "$client" "$type") || return 2
+  grants "$rows" "$path" && return 0
+  if [ -e "$TCC_USER_DB" ]; then
+    if rows=$(lookup "$TCC_USER_DB" "$service" "$client" "$type"); then
+      grants "$rows" "$path" && return 0
+      return 1
+    fi
+    systemService "$service" && return 1
+    return 2
+  fi
+  systemService "$service" && return 1
+  return 3
 }
 
 unreadable=()
@@ -119,6 +129,6 @@ if [ ${#unreadable[@]} -gt 0 ]; then
   echo "warning: app-identity: the process running the switch needs Full Disk Access to check them" >&2
 fi
 if [ ${#perUser[@]} -gt 0 ]; then
-  echo "warning: app-identity: this macOS keeps per-user permissions where they cannot be read, so these are unchecked: $(join "${perUser[@]}")" >&2
+  echo "warning: app-identity: macOS 27 moved the per-user TCC database where it cannot be read, so these are unchecked: $(join "${perUser[@]}")" >&2
 fi
 exit 0

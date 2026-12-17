@@ -200,12 +200,15 @@ the key, is reported missing. Reading the databases needs Full Disk Access for
 the process running the switch; without it, the activation says the declared
 permissions are unchecked.
 
-Accessibility, Input Monitoring, Screen Recording, Full Disk Access and the
-other system services are kept in the system database. The per-user services
-(Calendar, Camera, Microphone, ...) are kept in the user's database, which up
-to macOS 26 is in `~/Library` and readable with Full Disk Access. macOS 27
-keeps it in a protected system container nothing else can read, so there those
-are reported unchecked. Nothing is said when nothing declares a permission,
+Both the system's and the user's database are asked, and a grant in either
+counts: which one holds a service has moved between releases. The per-user
+database is in `~/Library` up to macOS 26; macOS 27 moved it into a protected
+system container, reported to be readable only from Recovery. There,
+Accessibility, Input Monitoring, Screen Recording, Full Disk Access and
+Developer Tools are still decided by the system database, and any other
+service not granted in it is reported unchecked.
+
+Nothing is said when nothing declares a permission,
 and the check never fails the activation. Permissions granted through an MDM
 profile are not stored in these databases, so they are reported missing.
 
