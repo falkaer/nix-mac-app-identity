@@ -1464,31 +1464,30 @@ in
         warning: app-identity: tool does not have Accessibility; grant it to $top/libexec/tool
         EOF
 
-        # macOS 27: the per-user database is gone from the user's Library. The
-        # system database still decides the services it holds; anything else
-        # not granted there is unchecked.
+        # No per-user database in the user's Library: only the system one is
+        # asked.
         mv user.db user.db.away
         check "no user database" <<EOF
         warning: app-identity: Keyed.app does not have Accessibility; grant it to $top/apps/Keyed.app
+        warning: app-identity: Keyed.app does not have Calendar; grant it to $top/apps/Keyed.app
+        warning: app-identity: Keyed.app does not have Microphone; grant it to $top/apps/Keyed.app
         warning: app-identity: Keyed.app does not have ScreenCapture; grant it to $top/apps/Keyed.app
         warning: app-identity: tool does not have Accessibility; grant it to $top/libexec/tool
-        warning: app-identity: macOS 27 moved the per-user TCC database where it cannot be read, so these are unchecked: Calendar for Keyed.app, Microphone for Keyed.app
         EOF
         mv user.db.away user.db
 
+        # A database that cannot be read leaves what no readable one grants
+        # unchecked rather than missing.
         chmod 000 user.db
         check "user database unreadable" <<EOF
-        warning: app-identity: Keyed.app does not have Accessibility; grant it to $top/apps/Keyed.app
-        warning: app-identity: Keyed.app does not have ScreenCapture; grant it to $top/apps/Keyed.app
-        warning: app-identity: tool does not have Accessibility; grant it to $top/libexec/tool
-        warning: app-identity: cannot read the TCC database, so these are unchecked: Calendar for Keyed.app, Microphone for Keyed.app;
+        warning: app-identity: cannot read the TCC database, so these are unchecked: Accessibility for Keyed.app, ScreenCapture for Keyed.app, Calendar for Keyed.app, Microphone for Keyed.app, Accessibility for tool;
         warning: app-identity: the process running the switch needs Full Disk Access to check them
         EOF
         chmod 644 user.db
 
         chmod 000 system.db
         check "system database unreadable" <<EOF
-        warning: app-identity: cannot read the TCC database, so these are unchecked: SystemPolicyAllFiles for Keyed.app, Accessibility for Keyed.app, ScreenCapture for Keyed.app, Calendar for Keyed.app, Camera for Keyed.app, Microphone for Keyed.app, ListenEvent for tool, Accessibility for tool;
+        warning: app-identity: cannot read the TCC database, so these are unchecked: SystemPolicyAllFiles for Keyed.app, Accessibility for Keyed.app, Camera for Keyed.app, Microphone for Keyed.app, ListenEvent for tool, Accessibility for tool;
         warning: app-identity: the process running the switch needs Full Disk Access to check them
         EOF
         chmod 644 system.db
