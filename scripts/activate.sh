@@ -86,27 +86,24 @@ launchctlFor() {
 
 mkdir -p "$installRoot" "$applications" "$programRoot/.state"
 
-# The one line printed: everything about to be signed, worked out before any
-# of it is, so it is said once.
-pending=()
+# One line per bundle or program about to be signed, naming the path to grant
+# permissions to, worked out before any of it is signed.
 for ((i = 0; i < $(jq '.apps | length' "$plan"); i++)); do
   manifest=$(jq -r ".apps[$i].manifest" "$plan")
   dest=$(jq -r ".apps[$i].dest" "$plan")
   if [ "$(cat "$dest/.app-identity" 2>/dev/null)" != "$manifest
 $certHash" ]; then
-    mapfile -t -O "${#pending[@]}" pending < <(jq -r '.apps[] | select(.mode == "sign") | .path | split("/") | last' "$manifest/manifest.json")
+    while IFS= read -r bundle; do
+      echo "app-identity: signing $applications/$bundle"
+    done < <(jq -r '.apps[] | select(.mode == "sign") | .path | split("/") | last' "$manifest/manifest.json")
   fi
 done
 for ((i = 0; i < $(jq '.programs | length' "$plan"); i++)); do
-  name=$(jq -r ".programs[$i].name" "$plan")
-  if [ "$(cat "$programRoot/.state/$name" 2>/dev/null)" != "$(jq -r ".programs[$i].source" "$plan")
+  if [ "$(cat "$programRoot/.state/$(jq -r ".programs[$i].name" "$plan")" 2>/dev/null)" != "$(jq -r ".programs[$i].source" "$plan")
 $certHash" ]; then
-    pending+=("$name")
+    echo "app-identity: signing $(jq -r ".programs[$i].path" "$plan")"
   fi
 done
-if [ ${#pending[@]} -gt 0 ]; then
-  echo "app-identity: signing ${pending[*]}"
-fi
 
 declare -A wantedDest=() wantedApp=() appSource=() changed=() created=()
 

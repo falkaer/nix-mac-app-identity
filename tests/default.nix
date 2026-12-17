@@ -1551,8 +1551,10 @@ in
         requiresIdentity "$dest/Applications/Demo.app" com.example.demo
         requiresIdentity "$top/apps/Demo.app" com.example.demo
         requiresIdentity "$top/libexec/tool" tool
-        # One line says what is signed, and nothing else is printed.
-        if [ "$(cat activate.log)" != "app-identity: signing Demo.app tool" ]; then
+        # One line per thing signed, naming the path to grant permissions to,
+        # and nothing else.
+        if [ "$(cat activate.log)" != "app-identity: signing $top/apps/Demo.app
+        app-identity: signing $top/libexec/tool" ]; then
           echo "the activation printed more than the one line:" >&2
           cat activate.log >&2
           exit 1
