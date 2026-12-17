@@ -44,7 +44,7 @@ let
       }
       ''
         mkdir $out
-        bash ${../scripts}/analyze.sh ${package} "$PWD/work" $out/manifest.json
+        bash ${../scripts/analyze.sh} ${package} "$PWD/work" $out/manifest.json
       '';
 
   # Taken from the manifest's own store path, so a change to the package or to

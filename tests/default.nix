@@ -1419,12 +1419,17 @@ in
         emitRequirement com.example.keyed stale.req "$(certificateHash ${otherIdentity})"
         emitRequirement tool tool.req "$(certificateHash ${identity})"
         schema='create table access (service text, client text, client_type integer, auth_value integer, csreq blob);'
+        # System services are decided by the system database alone, per-user
+        # ones by the user's: a grant in the wrong one does not count.
         sqlite3 system.db "$schema
           insert into access values ('kTCCServiceSystemPolicyAllFiles', 'com.example.keyed', 0, 2, readfile('app.req'));
           insert into access values ('kTCCServiceAccessibility', 'com.example.keyed', 0, 2, readfile('stale.req'));
-          insert into access values ('kTCCServiceAccessibility', '$top/libexec/tool', 1, 0, readfile('tool.req'));"
+          insert into access values ('kTCCServiceAccessibility', '$top/libexec/tool', 1, 0, readfile('tool.req'));
+          insert into access values ('kTCCServiceListenEvent', '$top/libexec/tool', 1, 2, readfile('tool.req'));
+          insert into access values ('kTCCServiceCamera', 'com.example.keyed', 0, 2, readfile('app.req'));"
         sqlite3 user.db "$schema
-          insert into access values ('kTCCServiceListenEvent', '$top/libexec/tool', 1, 2, readfile('tool.req'));"
+          insert into access values ('kTCCServiceCalendar', 'com.example.keyed', 0, 2, readfile('app.req'));
+          insert into access values ('kTCCServiceScreenCapture', 'com.example.keyed', 0, 2, readfile('app.req'));"
         export TCC_SYSTEM_DB=$top/system.db TCC_USER_DB=$top/user.db
 
         plan() {
@@ -1433,43 +1438,53 @@ in
             {
               applications: "\($top)/apps",
               apps: [{manifest: $manifest, dest: "unused", permissions: (if $declared then [
-                "kTCCServiceSystemPolicyAllFiles", "kTCCServiceAccessibility", "kTCCServiceScreenCapture"
+                "kTCCServiceSystemPolicyAllFiles", "kTCCServiceAccessibility", "kTCCServiceScreenCapture",
+                "kTCCServiceCalendar", "kTCCServiceCamera"
               ] else [] end)}],
               programs: [{name: "tool", source: $source, path: "\($top)/libexec/tool", permissions: (if $declared then [
                 "kTCCServiceListenEvent", "kTCCServiceAccessibility"
               ] else [] end)}]
             }' > plan.json
         }
+        check() {
+          PATH=${activation.path} ${activation.bash} ${scripts}/permissions.sh plan.json 2> warnings.log
+          sort warnings.log > got
+          sort > want
+          if ! diff want got; then
+            echo "$1: the warnings differ from the expected ones above" >&2
+            exit 1
+          fi
+        }
 
         plan true
-        PATH=${activation.path} ${activation.bash} ${scripts}/permissions.sh plan.json 2> warnings.log
-        sort warnings.log > got
-        sort > want <<EOF
+        check "both readable" <<EOF
         warning: app-identity: Keyed.app does not have Accessibility; grant it to $top/apps/Keyed.app
+        warning: app-identity: Keyed.app does not have Camera; grant it to $top/apps/Keyed.app
         warning: app-identity: Keyed.app does not have ScreenCapture; grant it to $top/apps/Keyed.app
         warning: app-identity: tool does not have Accessibility; grant it to $top/libexec/tool
         EOF
-        if ! diff want got; then
-          echo "the warnings differ from the expected ones above" >&2
-          exit 1
-        fi
 
-        chmod 000 user.db
-        PATH=${activation.path} ${activation.bash} ${scripts}/permissions.sh plan.json 2> warnings.log
-        grep -qF "permissions declared for Keyed.app tool are unchecked" warnings.log
-        grep -qF "needs Full Disk Access" warnings.log
-        if grep -qF "does not have" warnings.log; then
-          echo "a permission that could not be checked was reported missing" >&2
-          exit 1
-        fi
+        # macOS 27: no per-user database where it used to be. The system
+        # services are still checked.
+        mv user.db user.db.away
+        check "no user database" <<EOF
+        warning: app-identity: Keyed.app does not have Accessibility; grant it to $top/apps/Keyed.app
+        warning: app-identity: Keyed.app does not have ScreenCapture; grant it to $top/apps/Keyed.app
+        warning: app-identity: tool does not have Accessibility; grant it to $top/libexec/tool
+        warning: app-identity: this macOS keeps per-user permissions where they cannot be read, so these are unchecked: Calendar for Keyed.app, Camera for Keyed.app
+        EOF
+        mv user.db.away user.db
+
+        chmod 000 system.db
+        check "system database unreadable" <<EOF
+        warning: app-identity: Keyed.app does not have Camera; grant it to $top/apps/Keyed.app
+        warning: app-identity: cannot read the TCC database, so these are unchecked: SystemPolicyAllFiles for Keyed.app, Accessibility for Keyed.app, ScreenCapture for Keyed.app, ListenEvent for tool, Accessibility for tool;
+        warning: app-identity: the process running the switch needs Full Disk Access to check them
+        EOF
+        chmod 644 system.db
 
         plan false
-        PATH=${activation.path} ${activation.bash} ${scripts}/permissions.sh plan.json 2> warnings.log
-        if [ -s warnings.log ]; then
-          echo "with nothing declared, the check still warned:" >&2
-          cat warnings.log >&2
-          exit 1
-        fi
+        check "nothing declared" < /dev/null
         touch $out
       '';
 

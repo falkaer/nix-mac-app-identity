@@ -16,12 +16,25 @@ CSREQ=${CSREQ-/usr/bin/csreq}
 
 applications=$(jq -r .applications "$plan")
 systemDb=${TCC_SYSTEM_DB-/Library/Application Support/com.apple.TCC/TCC.db}
+# Up to macOS 26 the per-user database is in the user's Library, readable with
+# Full Disk Access. macOS 27 keeps it in a protected system container that
+# nothing outside tccd can read.
 if [ -z "${TCC_USER_DB+set}" ]; then
   user=$(jq -r '.primaryUser // empty' "$plan")
   home=$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //')
   TCC_USER_DB=$home/Library/Application\ Support/com.apple.TCC/TCC.db
 fi
-databases=("$systemDb" "$TCC_USER_DB")
+
+# Services macOS keeps in the system database, which therefore decides them on
+# its own. Every other service is kept per user.
+systemService() {
+  case $1 in
+  kTCCServiceAccessibility | kTCCServiceListenEvent | kTCCServicePostEvent | kTCCServiceScreenCapture | \
+    kTCCServiceSystemPolicyAllFiles | kTCCServiceSystemPolicySysAdminFiles | kTCCServiceDeveloperTool | \
+    kTCCServiceEndpointSecurityClient) return 0 ;;
+  *) return 1 ;;
+  esac
+}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -31,21 +44,27 @@ sqlQuote() {
 }
 
 # Prints "<auth_value> <csreq as hex>" for every row granting or denying the
-# service to the client, or fails when a database cannot be read.
+# service to the client in one database, or fails when it cannot be read.
 lookup() {
-  local service=$1 client=$2 type=$3 db
-  for db in "${databases[@]}"; do
-    sqlite3 -readonly "$db" \
-      "select auth_value || ' ' || coalesce(hex(csreq), '') from access
-       where service = $(sqlQuote "$service") and client = $(sqlQuote "$client") and client_type = $type;" \
-      2>/dev/null || return 2
-  done
+  local db=$1 service=$2 client=$3 type=$4
+  sqlite3 -readonly "$db" \
+    "select auth_value || ' ' || coalesce(hex(csreq), '') from access
+     where service = $(sqlQuote "$service") and client = $(sqlQuote "$client") and client_type = $type;" \
+    2>/dev/null
 }
 
-# 0 granted, 1 not granted, 2 cannot tell.
+# 0 granted, 1 not granted, 2 the database cannot be read, 3 the database
+# cannot be read on this macOS.
 granted() {
-  local service=$1 client=$2 type=$3 path=$4 rows auth hex requirement
-  rows=$(lookup "$service" "$client" "$type") || return 2
+  local service=$1 client=$2 type=$3 path=$4 db rows auth hex requirement
+  if systemService "$service"; then
+    db=$systemDb
+  elif [ -e "$TCC_USER_DB" ]; then
+    db=$TCC_USER_DB
+  else
+    return 3
+  fi
+  rows=$(lookup "$db" "$service" "$client" "$type") || return 2
   while read -r auth hex; do
     # 2 allowed, 3 limited
     [ "$auth" = 2 ] || [ "$auth" = 3 ] || continue
@@ -58,19 +77,18 @@ granted() {
   return 1
 }
 
-unchecked=()
+unreadable=()
+perUser=()
 check() {
-  local name=$1 client=$2 type=$3 path=$4 service status
+  local name=$1 client=$2 type=$3 path=$4 service
   shift 4
   for service in "$@"; do
     granted "$service" "$client" "$type" "$path"
-    status=$?
-    if [ $status -eq 1 ]; then
-      echo "warning: app-identity: $name does not have ${service#kTCCService}; grant it to $path" >&2
-    elif [ $status -eq 2 ]; then
-      unchecked+=("$name")
-      return
-    fi
+    case $? in
+    1) echo "warning: app-identity: $name does not have ${service#kTCCService}; grant it to $path" >&2 ;;
+    2) unreadable+=("${service#kTCCService} for $name") ;;
+    3) perUser+=("${service#kTCCService} for $name") ;;
+    esac
   done
 }
 
@@ -92,8 +110,15 @@ for ((i = 0; i < programCount; i++)); do
   check "$(jq -r ".programs[$i].name" "$plan")" "$path" 1 "$path" "${permissions[@]}"
 done
 
-if [ ${#unchecked[@]} -gt 0 ]; then
-  echo "warning: app-identity: cannot read the TCC databases, so the permissions declared for ${unchecked[*]} are unchecked;" >&2
+join() {
+  local IFS=,
+  printf '%s' "$*" | sed 's/,/, /g'
+}
+if [ ${#unreadable[@]} -gt 0 ]; then
+  echo "warning: app-identity: cannot read the TCC database, so these are unchecked: $(join "${unreadable[@]}");" >&2
   echo "warning: app-identity: the process running the switch needs Full Disk Access to check them" >&2
+fi
+if [ ${#perUser[@]} -gt 0 ]; then
+  echo "warning: app-identity: this macOS keeps per-user permissions where they cannot be read, so these are unchecked: $(join "${perUser[@]}")" >&2
 fi
 exit 0

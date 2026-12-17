@@ -372,6 +372,19 @@ in
     )).success
   );
 
+  # The install path comes from the manifest, so anything the manifest depends
+  # on beyond the analysis re-signs every app when it changes.
+  # Only the .drv is needed, not its build closure.
+  manifest-depends-only-on-the-analysis =
+    runCommand "check-manifest-depends-only-on-the-analysis" { }
+      ''
+        if grep -qF ${appIdentity.activation.scripts} ${builtins.unsafeDiscardOutputDependency prepared.manifest.drvPath}; then
+          echo "the manifest depends on the activation scripts" >&2
+          exit 1
+        fi
+        touch $out
+      '';
+
   lib-merge = check "lib-merge" (merged.lib.sentinel.marker && merged.lib.appIdentity ? app);
 
   linux-eval = check "linux-eval" (
