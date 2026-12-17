@@ -202,3 +202,6 @@ for ((i = 0; i < jobCount; i++)); do
   refreshJob "$(jq -r ".jobs[$i].label" "$plan")" "$(jq -r ".jobs[$i].domain" "$plan")" \
     "$(jq -r ".jobs[$i].user // empty" "$plan")" "$startIfStopped"
 done
+
+# Only ever warns.
+bash "$scripts/permissions.sh" "$plan" || true

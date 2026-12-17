@@ -2,18 +2,24 @@
   lib,
   runCommand,
   programRoot,
+  permissionsOf,
 }:
 
-name: source:
+# arg is the executable, or { source; permissions; } to also have activation
+# warn about the permissions it lacks.
+name: arg:
 
 let
+  args = if builtins.isAttrs arg && arg ? source then arg else { source = arg; };
+  inherit (args) source;
+  permissions = permissionsOf (args.permissions or [ ]);
   path = "${programRoot}/${name}";
   marker =
     runCommand "app-identity-program-${name}"
       {
         identity = builtins.toJSON {
           program = {
-            inherit name path;
+            inherit name path permissions;
             source = "${source}";
           };
         };

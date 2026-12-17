@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ver
 
 - **`lib.appIdentity.app`**: returns a package with its `.app` bundles given a stable identity, to use wherever the package would go. Its `bin/` points into the signed install, and its `installPath` leads there.
 - **`lib.appIdentity.program`**: signs a bare executable to the fixed path `/usr/local/libexec/app-identity/<name>` and returns a path that runs it. Until the first signed copy exists, the path holds an unsigned copy, so whatever runs the program during the first activation finds it.
+- **Declared permissions**: `app { package; permissions = [ ... ]; }` and `program name { source; permissions = [ ... ]; }` take TCC service names. After signing, the activation warns about every declared permission the signed copy does not have in the TCC databases, naming the bundle or path to grant it to, and says when it cannot read them. It never fails the activation.
 - **Discovery through the closure**: using `app` or `program` anywhere in the system or its home-manager generations is what registers it. Every launchd job depending on one, however indirectly, is found the same way: a running one is restarted when what it runs changes, and a stopped one is started when an app it depends on is installed for the first time.
 
 ### Removed

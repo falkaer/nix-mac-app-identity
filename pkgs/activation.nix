@@ -11,12 +11,13 @@
   perl,
   rcodesign,
   rsync,
+  sqlite,
 }:
 
 {
   bash = lib.getExe bash;
   scripts = ../scripts;
-  # launchctl, sudo, id and codesign come from the system.
+  # launchctl, sudo, id, dscl, codesign and csreq come from the system.
   path =
     lib.makeBinPath [
       coreutils
@@ -29,6 +30,7 @@
       perl
       rcodesign
       rsync
+      sqlite
     ]
     + ":/usr/bin:/bin:/usr/sbin:/sbin";
 }

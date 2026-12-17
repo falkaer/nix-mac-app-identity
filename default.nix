@@ -5,7 +5,8 @@ let
   # next to the copies in `applications`.
   installRoot = "/usr/local/app-identity";
   programRoot = "/usr/local/libexec/app-identity";
-  prepareApp = pkgs.callPackage ./pkgs/prepare-app.nix { inherit installRoot; };
+  permissionsOf = import ./pkgs/permissions.nix { inherit (pkgs) lib; };
+  prepareApp = pkgs.callPackage ./pkgs/prepare-app.nix { inherit installRoot permissionsOf; };
   indexer = pkgs.writers.writePython3 "app-identity-index" {
     flakeIgnore = [ "E501" ];
   } (builtins.readFile ./scripts/index.py);
@@ -23,7 +24,7 @@ in
   # use it wherever the package would go.
   app = arg: (prepareApp arg).stabilized;
   # A path that runs the signed copy of an executable at a fixed path.
-  program = pkgs.callPackage ./pkgs/program.nix { inherit programRoot; };
+  program = pkgs.callPackage ./pkgs/program.nix { inherit programRoot permissionsOf; };
   mkAppBundle = pkgs.callPackage ./pkgs/app-bundle.nix { };
 
   plan = pkgs.callPackage ./pkgs/plan.nix { inherit indexer; };

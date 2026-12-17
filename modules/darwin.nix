@@ -47,6 +47,7 @@ in
         settings = {
           key = cfg.keyFile;
           inherit (appIdentity) installRoot applications programRoot;
+          inherit (config.system) primaryUser;
         };
         roots = [
           config.system.path

@@ -168,6 +168,40 @@ runs the program during the first activation, before the key is provisioned
 (the nix daemon, above), finds it. No permission can have been granted to a
 path that did not exist.
 
+### Declaring Permissions
+
+Both helpers take the permissions a program needs, as TCC service names with or
+without the `kTCCService` prefix (`SystemPolicyAllFiles` is Full Disk Access,
+`ListenEvent` is Input Monitoring):
+
+```nix
+programs.kitty.package = config.lib.appIdentity.app {
+  package = pkgs.kitty;
+  permissions = [ "SystemPolicyAllFiles" ];
+};
+
+config.lib.appIdentity.program "kanata" {
+  source = lib.getExe pkgs.kanata;
+  permissions = [ "Accessibility" "ListenEvent" ];
+}
+```
+
+After signing, the activation looks each one up in the system's and the
+primary user's TCC databases, and warns about every one the signed copy does
+not have, with what to grant it to:
+
+```
+warning: app-identity: kitty.app does not have SystemPolicyAllFiles; grant it to /Applications/Nix Signed Apps/kitty.app
+```
+
+A grant counts only when it was made under a requirement the signed copy
+satisfies, so one made before switching to this identity, or before replacing
+the key, is reported missing. Reading the databases needs Full Disk Access for
+the process running the switch; without it, the activation says the declared
+permissions are unchecked. Nothing is said when nothing declares a permission,
+and the check never fails the activation. Permissions granted through an MDM
+profile are not stored in these databases, so they are reported missing.
+
 ### Wrapping an Executable in a Bundle
 
 `config.lib.appIdentity.mkAppBundle` wraps an executable in a minimal `.app`,
@@ -208,7 +242,8 @@ on it.
    rewritten to that path, and its bundles are signed. Every program is signed
    to its fixed path. Both are checked with `codesign --verify -R`.
 3. Each bundle is copied to `/Applications/Nix Signed Apps`.
-4. A launchd job that depends on anything installed or signed anew is
+4. Every declared permission is checked, as described above.
+5. A launchd job that depends on anything installed or signed anew is
    restarted if it is running. A stopped one is started only when an app it
    depends on was installed for the first time: its plist was loaded before the
    install existed, so it failed to start. A job that ran and finished, such as

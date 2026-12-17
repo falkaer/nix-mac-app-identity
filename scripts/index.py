@@ -63,8 +63,11 @@ def main():
         with open(marker) as f:
             identity = json.load(f)
         if "app" in identity:
+            # One package can be used in several places, each declaring its
+            # own permissions: it is installed once and needs all of them.
             app = identity["app"]
-            apps[app["dest"]] = app["manifest"]
+            entry = apps.setdefault(app["dest"], {"manifest": app["manifest"], "dest": app["dest"], "permissions": set()})
+            entry["permissions"].update(app.get("permissions", []))
             needs_of[path] = "app:" + app["dest"]
         elif "program" in identity:
             program = identity["program"]
@@ -75,7 +78,8 @@ def main():
                     " they cannot share %s"
                     % (program["name"], known["source"], program["source"], program["path"])
                 )
-            programs[program["name"]] = program
+            entry = programs.setdefault(program["name"], dict(program, permissions=set()))
+            entry["permissions"].update(program.get("permissions", []))
             needs_of[path] = "program:" + program["name"]
 
     cache = {}
@@ -109,8 +113,8 @@ def main():
         add_jobs(os.path.join(generation, "LaunchAgents"), domain_of, home["user"])
 
     plan = dict(config["settings"])
-    plan["apps"] = [{"manifest": apps[dest], "dest": dest} for dest in sorted(apps)]
-    plan["programs"] = [programs[name] for name in sorted(programs)]
+    plan["apps"] = [dict(apps[dest], permissions=sorted(apps[dest]["permissions"])) for dest in sorted(apps)]
+    plan["programs"] = [dict(programs[name], permissions=sorted(programs[name]["permissions"])) for name in sorted(programs)]
     plan["jobs"] = jobs
     json.dump(plan, sys.stdout, indent=2, sort_keys=True)
 

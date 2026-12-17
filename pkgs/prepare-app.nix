@@ -8,6 +8,7 @@
   rsync,
   runCommand,
   installRoot,
+  permissionsOf,
 }:
 
 arg:
@@ -16,6 +17,8 @@ let
   args = if lib.isDerivation arg then { package = arg; } else arg;
   inherit (args) package;
   allowUnsupported = args.allowUnsupported or false;
+  # Checked during activation, which warns about any its bundles lack.
+  permissions = permissionsOf (args.permissions or [ ]);
 
   source = package.outPath;
   # /nix/store/<32-character hash>-
@@ -69,6 +72,7 @@ let
           app = {
             manifest = "${manifest}";
             dest = path;
+            inherit permissions;
           };
         };
       }

@@ -15,6 +15,7 @@
   runCommand,
   runCommandCC,
   shellcheck,
+  sqlite,
   writeScript,
 }:
 
@@ -1384,6 +1385,91 @@ in
           exit 1
         fi
         grep -qF "is not a Mach-O executable" stderr.log
+        touch $out
+      '';
+
+  # Grants made under the signed copy's requirement count, in either database;
+  # a missing row, a denied one, or one recorded under another certificate is
+  # warned about with what to grant. Reading the databases needs Full Disk
+  # Access, which is only mentioned when something declared a permission.
+  activation-warns-about-missing-permissions =
+    let
+      pkg = mkPkg {
+        name = "Keyed";
+        identifier = "com.example.keyed";
+      };
+      installed = install { arg = pkg; };
+    in
+    runCommand "check-activation-warns-about-missing-permissions"
+      {
+        nativeBuildInputs = installTools ++ [ sqlite ];
+        __impureHostDeps = [
+          "/usr/bin/codesign"
+          "/usr/bin/csreq"
+        ];
+      }
+      ''
+        source ${scripts}/requirement.sh
+        top=$PWD
+        mkdir apps
+        cp -R ${installed}/Applications/Keyed.app apps/
+        bash ${scripts}/sign-program.sh tool ${daemon}/bin/daemon ${identity} "$top/libexec/tool" > /dev/null
+
+        emitRequirement com.example.keyed app.req "$(certificateHash ${identity})"
+        emitRequirement com.example.keyed stale.req "$(certificateHash ${otherIdentity})"
+        emitRequirement tool tool.req "$(certificateHash ${identity})"
+        schema='create table access (service text, client text, client_type integer, auth_value integer, csreq blob);'
+        sqlite3 system.db "$schema
+          insert into access values ('kTCCServiceSystemPolicyAllFiles', 'com.example.keyed', 0, 2, readfile('app.req'));
+          insert into access values ('kTCCServiceAccessibility', 'com.example.keyed', 0, 2, readfile('stale.req'));
+          insert into access values ('kTCCServiceAccessibility', '$top/libexec/tool', 1, 0, readfile('tool.req'));"
+        sqlite3 user.db "$schema
+          insert into access values ('kTCCServiceListenEvent', '$top/libexec/tool', 1, 2, readfile('tool.req'));"
+        export TCC_SYSTEM_DB=$top/system.db TCC_USER_DB=$top/user.db
+
+        plan() {
+          jq -n --arg top "$top" --arg manifest ${(prepareApp pkg).manifest} \
+            --arg source ${daemon}/bin/daemon --argjson declared "$1" '
+            {
+              applications: "\($top)/apps",
+              apps: [{manifest: $manifest, dest: "unused", permissions: (if $declared then [
+                "kTCCServiceSystemPolicyAllFiles", "kTCCServiceAccessibility", "kTCCServiceScreenCapture"
+              ] else [] end)}],
+              programs: [{name: "tool", source: $source, path: "\($top)/libexec/tool", permissions: (if $declared then [
+                "kTCCServiceListenEvent", "kTCCServiceAccessibility"
+              ] else [] end)}]
+            }' > plan.json
+        }
+
+        plan true
+        bash ${scripts}/permissions.sh plan.json 2> warnings.log
+        sort warnings.log > got
+        sort > want <<EOF
+        warning: app-identity: Keyed.app does not have Accessibility; grant it to $top/apps/Keyed.app
+        warning: app-identity: Keyed.app does not have ScreenCapture; grant it to $top/apps/Keyed.app
+        warning: app-identity: tool does not have Accessibility; grant it to $top/libexec/tool
+        EOF
+        if ! diff want got; then
+          echo "the warnings differ from the expected ones above" >&2
+          exit 1
+        fi
+
+        chmod 000 user.db
+        bash ${scripts}/permissions.sh plan.json 2> warnings.log
+        grep -qF "permissions declared for Keyed.app tool are unchecked" warnings.log
+        grep -qF "needs Full Disk Access" warnings.log
+        if grep -qF "does not have" warnings.log; then
+          echo "a permission that could not be checked was reported missing" >&2
+          exit 1
+        fi
+
+        plan false
+        bash ${scripts}/permissions.sh plan.json 2> warnings.log
+        if [ -s warnings.log ]; then
+          echo "with nothing declared, the check still warned:" >&2
+          cat warnings.log >&2
+          exit 1
+        fi
         touch $out
       '';
 
