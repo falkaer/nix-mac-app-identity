@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Ver
 
 ## [Unreleased]
 
+### Changed
+
+- **Signing key**: everything is now signed with a key you provision, set with `system.appIdentity.keyFile` (e.g. a sops-nix secret), under the designated requirement `identifier "<id>" and certificate leaf = H"<sha1>"`, instead of ad-hoc under `identifier "<id>"`, which any local process could satisfy. The key is read during activation, at `system.activationScripts.postActivation` order 1600, after sops-nix has installed its secrets, and never enters the store. Permissions have to be granted once more after switching.
+- **Install location**: signed packages are installed outside the store, at `/usr/local/app-identity/<hash>-<name>`, a path of the same length as the store path so references can be rewritten in place. Each bundle is copied to `/Applications/Nix Signed Apps`, where Spotlight and the Dock find it at a path that does not change between versions.
+- **nix-darwin module required**: the signing happens in the nix-darwin activation. The home-manager module only works within a nix-darwin configuration that imports the nix-darwin module, and asserts that it does.
+- **`mkAppBundle`** returns the unsigned bundle; pass it to `lib.appIdentity.app`.
+- **Output name length**: the 207-character limit on a package's store name is gone.
+
+### Added
+
+- **`lib.appIdentity.app`**: returns a package with its `.app` bundles given a stable identity, to use wherever the package would go. Its `bin/` points into the signed install, and its `installPath` leads there.
+- **`lib.appIdentity.program`**: signs a bare executable to the fixed path `/usr/local/libexec/app-identity/<name>` and returns a path that runs it. Until the first signed copy exists, the path holds an unsigned copy, so whatever runs the program during the first activation finds it.
+- **Discovery through the closure**: using `app` or `program` anywhere in the system or its home-manager generations is what registers it. Every launchd job depending on one, however indirectly, is found the same way: a running one is restarted when what it runs changes, and a stopped one is started when an app it depends on is installed for the first time.
+
+### Removed
+
+- **`stabilizeApp`** and the `system.appIdentity.apps` and `targets.darwin.appIdentity.apps` options: use `lib.appIdentity.app` where the package is used.
+- **The overlay's `stabilizeApp`**: the overlay provides `mkAppBundle` only.
+
 ## [2026.09.22]
 
 ### Added

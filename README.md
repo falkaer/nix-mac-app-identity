@@ -4,7 +4,9 @@ macOS applications and daemons built by Nix lack a stable code signing
 identity. Every rebuild produces a different binary hash or store path, causing
 macOS to revoke granted permissions (Accessibility, Input Monitoring, etc.).
 
-This project gives those programs an identity that does not change.
+This project gives those programs an identity that does not change, signed with
+a key only you hold, so permissions survive rebuilds and no other code can
+claim them.
 
 ## The Problem
 
@@ -27,145 +29,215 @@ requirement. Nix breaks this in two ways:
   `makeWrapper` scripts make `bash` the responsible process, breaking grants
   whenever nixpkgs updates `bash`.
 
+A requirement that names only the bundle identifier would survive rebuilds, but
+any local process can ad-hoc sign its own bundle under that identifier and
+inherit the grant. The requirement has to name something only you can produce:
+a signature by your own key.
+
 ## Usage
 
 Add the input to your `flake.nix`:
 
 ```nix
-inputs.nix-mac-app-identity.url = "github:natsukium/nix-mac-app-identity";
+inputs.nix-mac-app-identity.url = "github:falkaer/nix-mac-app-identity";
 ```
 
-The helpers come from the flake itself, with no overlay to set up:
+### The signing key
 
-```nix
-appIdentity = pkgs.callPackage inputs.nix-mac-app-identity { };
+Everything is signed with one key, read during activation from a file you
+provision, e.g. with sops-nix. The file is a PEM holding the private key and a
+self-signed certificate for it with the code signing extended key usage, for
+example made with:
+
+```console
+$ openssl req -x509 -newkey rsa:2048 -nodes -days 36500 \
+    -subj "/CN=nix-mac-app-identity" \
+    -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "keyUsage=critical,digitalSignature" \
+    -addext "extendedKeyUsage=critical,codeSigning" \
+    -keyout key.pem -out cert.pem
+$ cat key.pem cert.pem
 ```
 
-This gives `appIdentity.stabilizeApp` and `appIdentity.mkAppBundle`, used
-below.
+The key never enters the Nix store: a build can be submitted by any local user
+and could read it there.
 
-### GUI Applications
+### Modules
 
-Use the home-manager or nix-darwin module:
+The signing happens in the nix-darwin activation, so the nix-darwin module is
+required. The home-manager module exposes the same helpers to home-manager
+configurations managed by nix-darwin.
 
 ```nix
-# home-manager (requires copyApps or linkApps enabled)
-{
-  imports = [ inputs.nix-mac-app-identity.homeManagerModules.default ];
-  targets.darwin.appIdentity.apps = [ pkgs.handy ];
-}
-
 # nix-darwin
+{ config, ... }:
 {
   imports = [ inputs.nix-mac-app-identity.darwinModules.default ];
-  system.appIdentity.apps = [ pkgs.handy ];
+  system.appIdentity.keyFile = config.sops.secrets."app-identity".path;
 }
-```
 
-List packages here _instead of_ in `home.packages` or
-`environment.systemPackages` to avoid installing duplicate bundles with the
-same identifier.
-
-#### From another module
-
-Once the module is imported, `config.lib.appIdentity` exposes the same helpers
-to other modules in the configuration. Called with the same package set, it
-builds the same derivation as the `pkgs.callPackage` route above:
-
-```nix
-{ config, pkgs, lib, ... }:
-let
-  skhdApp = config.lib.appIdentity.mkAppBundle {
-    package = pkgs.skhd;
-    identifier = "com.koekeishiya.skhd";
-  };
-in
+# home-manager
 {
-  programs.kitty.package = config.lib.appIdentity.stabilizeApp pkgs.kitty;
-
-  launchd.agents.skhd.config.ProgramArguments = [ (lib.getExe skhdApp) ];
+  imports = [ inputs.nix-mac-app-identity.homeManagerModules.default ];
 }
 ```
 
-- Available whenever the module is imported, even with an empty `apps`.
-- Not usable inside `imports`.
-- A submodule receives its own `config`, so a parent passes the helper or the result in.
-- On Linux the attribute exists, but applying a helper is unsupported and may fail at evaluation or build.
+The signing step runs at `system.activationScripts.postActivation` order 1600,
+after sops-nix has installed its secrets (1500), both on a switch and on the
+first activation.
 
-#### Standalone
+### Applications
 
-Without the module, stabilize a package by hand:
+`config.lib.appIdentity.app` takes a package and returns it with its `.app`
+bundles given a stable identity. Use it wherever the package would go:
 
 ```nix
+{ config, lib, pkgs, ... }:
 {
-  environment.systemPackages = [ (appIdentity.stabilizeApp pkgs.handy) ];
+  programs.kitty.package = config.lib.appIdentity.app pkgs.kitty;
+
+  home.packages = [ (config.lib.appIdentity.app pkgs.handy) ];
+
+  launchd.agents.itsycal.config.Program =
+    lib.getExe (config.lib.appIdentity.app pkgs.itsycal);
 }
 ```
 
-`stabilizeApp` fails the build on a package it cannot give a stable identity:
-one whose `Contents/MacOS` holds something other than a Mach-O, and one that
-carries no `.app` at all. To install such a package as it is, pass an attribute
-set instead of the package:
+Use it _instead of_ the plain package: a second, unsigned copy would give macOS
+two bundles with one identifier to choose between.
+
+The returned package's `bin/` points into the signed install, and it carries no
+`.app`. Each bundle is copied to `/Applications/Nix Signed Apps/<App>.app`,
+where Spotlight and the Dock find it at a path that does not change between
+versions. For a bundle without a program in `bin/`, the returned package's
+`installPath` leads to the signed install:
 
 ```nix
-appIdentity.stabilizeApp {
+"${(config.lib.appIdentity.app pkgs.itsycal).installPath}/Applications/Itsycal.app/Contents/MacOS/Itsycal"
+```
+
+`app` fails the build on a package it cannot give a stable identity: one whose
+`Contents/MacOS` holds something other than a Mach-O, and one that carries no
+`.app` at all. To install such a package as it is, pass an attribute set
+instead:
+
+```nix
+config.lib.appIdentity.app {
   package = pkgs.firefox;
   allowUnsupported = true;
 }
 ```
 
-The build then warns and leaves the bundle untouched, rather than silently
+The build then warns and leaves the bundle unsigned, rather than silently
 producing a package whose permissions will not survive a rebuild.
 
 ### Bare Executables
 
-Wrap an executable in a minimal `.app` bundle with `appIdentity.mkAppBundle`:
+`config.lib.appIdentity.program` takes a name and an executable, and returns a
+path that runs a signed copy of it at the fixed path
+`/usr/local/libexec/app-identity/<name>`. macOS records a permission granted to
+a bare executable against that path.
 
 ```nix
-let
-  skhdApp = appIdentity.mkAppBundle {
-    package = pkgs.skhd;
-    identifier = "com.koekeishiya.skhd";
-  };
-in
+{ config, lib, pkgs, ... }:
 {
-  launchd.agents.skhd.config.ProgramArguments = [ (lib.getExe skhdApp) ];
+  launchd.user.agents.kanata.serviceConfig.ProgramArguments = [
+    "/usr/bin/sudo"
+    (config.lib.appIdentity.program "kanata" (lib.getExe pkgs.kanata))
+    "--cfg"
+    "${./keyboard.kbd}"
+  ];
+
+  nix.package = pkgs.symlinkJoin {
+    inherit (pkgs.lix) pname version;
+    paths = map (output: pkgs.lix.${output}) pkgs.lix.meta.outputsToInstall;
+    postBuild = ''
+      for program in $out/bin/*; do
+        ln -sf ${config.lib.appIdentity.program "nix" (lib.getExe pkgs.lix)} "$program"
+      done
+    '';
+  };
 }
+```
+
+The name is the signing identifier and names the file, so two different
+executables cannot share one: a configuration that tries fails to build.
+
+Until a signed copy exists, the fixed path holds an unsigned copy, so whatever
+runs the program during the first activation, before the key is provisioned
+(the nix daemon, above), finds it. No permission can have been granted to a
+path that did not exist.
+
+### Wrapping an Executable in a Bundle
+
+`config.lib.appIdentity.mkAppBundle` wraps an executable in a minimal `.app`,
+for a program that should be identified by a bundle identifier rather than by
+its path:
+
+```nix
+config.lib.appIdentity.app (config.lib.appIdentity.mkAppBundle {
+  package = pkgs.skhd;
+  identifier = "com.koekeishiya.skhd";
+})
 ```
 
 `name`, `version`, and `mainProgram` default to the package's metadata; pass
 any explicitly to override. For an unmanaged binary, pass `executable` and
-`name` instead of `package`.
-
-The result is an ordinary package whose `$out/bin/<mainProgram>` links into the
-bundle. The bundle stays in the Nix store without being copied to
-`/Applications`; macOS matches permissions by its identifier.
-
-Bundled applications are hidden from the Dock. Pass `showInDock = true` for one
-that belongs there.
+`name` instead of `package`. Bundled applications are hidden from the Dock.
+Pass `showInDock = true` for one that belongs there.
 
 ## How It Works
 
+### Finding What to Sign
+
+Using `app` or `program` is what registers it: each returns a store path
+carrying `nix-support/app-identity.json`. At build time, the nix-darwin module
+indexes the closure of everything the system makes live (the system profile,
+`/etc`, the launchd plists, the applications, and every home-manager
+generation) for those markers, and records for every launchd job which of them
+its plist depends on, however indirectly. The nix daemon's plist names
+`nix.package`, which links to `program "nix"`, so the daemon is found to depend
+on it.
+
+### Activation
+
+1. Before anything else, every program whose fixed path does not exist gets an
+   unsigned copy there.
+2. After the key is provisioned, every package used through `app` is copied to
+   `/usr/local/app-identity/<hash>-<name>`, references to its store path are
+   rewritten to that path, and its bundles are signed. Every program is signed
+   to its fixed path. Both are checked with `codesign --verify -R`.
+3. Each bundle is copied to `/Applications/Nix Signed Apps`.
+4. A launchd job that depends on anything installed or signed anew is
+   restarted if it is running. A stopped one is started only when an app it
+   depends on was installed for the first time: its plist was loaded before the
+   install existed, so it failed to start. A job that ran and finished, such as
+   a one-shot at boot, is left alone.
+
+Anything already installed from the same package with the same certificate is
+skipped, so a switch that changes nothing signs nothing and restarts nothing. A
+new key re-signs everything. An install is removed once the package it came
+from has been garbage collected, so a process of an older generation can keep
+running from it until then.
+
 ### Designated Requirements
 
-`stabilizeApp` signs bundles under a designated requirement naming only the
-bundle identifier:
+Everything is signed under a designated requirement naming the identifier and
+your certificate:
 
 ```
-designated => identifier "com.pais.handy"
+designated => identifier "com.pais.handy" and certificate leaf = H"<sha1>"
 ```
 
-The signature is ad-hoc (requiring no certificate or keychain setup). Signing
-happens inside the Nix derivation, surviving byte-for-byte when copied into
-`/Applications`. Subsequent builds share the same identifier and retain
-permissions.
+No code signed with any other key satisfies it, and rebuilds keep satisfying
+it.
 
 Every Mach-O under `Contents/MacOS` is signed under that same requirement, not
 just the bundle's main executable. A `makeBinaryWrapper` stub execs a hidden
 sibling (`.handy-wrapped`), and the kernel holds _that_ process, so a helper
-left with its own file-name identifier and `cdhash` requirement would lose the
-grant on every rebuild. Nested bundles (`.plugin`, `.framework`) keep the
-identifier of their own `Info.plist`.
+left with its own file-name identifier would lose the grant on every rebuild.
+Nested bundles (`.plugin`, `.framework`) keep the identifier of their own
+`Info.plist`.
 
 ### Vendor Signatures
 
@@ -174,21 +246,20 @@ untouched; their requirement already names a stable Team ID.
 
 ### Path Rewriting & Deduplication
 
-- References to the original store path are repointed to the new output: in
-  wrapper scripts and other text files, and in Mach-O binaries inside the
-  bundle, which the signer rebuilds afterwards. A Mach-O can only be rewritten
-  in place, so the stabilized output is given the source's own store name to
-  keep the two paths equal in length. Identify the result by `pname` rather
-  than by its store name; a bundle from `mkAppBundle` is named `<App>.app`.
-- Binaries outside the bundle pointing back to the old store path abort the
-  build, because they could execute into unsigned code and nothing re-signs
-  them after a rewrite. So do Mach-Os sitting where a signer seals without
-  signing (`Info.plist`, `PkgInfo`, `_MASReceipt`, `_CodeSignature`), where a
-  rewrite would leave a signature the bytes no longer match. Binary files that
-  are not Mach-O (archives, databases, compiled resources) are left as they
-  are.
+- The install path has exactly the length of the package's store path: the
+  hash in `<hash>-<name>` fills what `/usr/local/app-identity` leaves. References
+  to the store path are rewritten to it in place: in wrapper scripts and other
+  text files, and in Mach-O binaries inside the bundle, which the signer
+  rebuilds afterwards. A stub execs the signed sibling in the install, not the
+  unsigned one in the store.
+- Binaries outside the bundle pointing back to the store path abort the build,
+  because they could execute into unsigned code and nothing re-signs them after
+  a rewrite. So do Mach-Os sitting where a signer seals without signing
+  (`Info.plist`, `PkgInfo`, `_MASReceipt`, `_CodeSignature`), where a rewrite
+  would leave a signature the bytes no longer match. Binary files that are not
+  Mach-O (archives, databases, compiled resources) are left as they are.
 - Duplicate binaries in `bin/` matching `Contents/MacOS/` become relative links
-  into the bundle, preventing them from carrying separate store-path identities.
+  into the bundle, preventing them from carrying separate identities.
 
 ### Bundle Inspection (`mkAppBundle`)
 
@@ -201,14 +272,14 @@ a bundle), and rejects binaries loading libraries via `@executable_path` or
 
 ```console
 # Watch real-time TCC decisions from the unified log (no Full Disk Access needed)
-$ nix run github:natsukium/nix-mac-app-identity#tcc-watch -- --last 5m handy
+$ nix run github:falkaer/nix-mac-app-identity#tcc-watch -- --last 5m handy
 2026-09-18 10:08:22.202832  [457.621] accessor identifier=handy
-                                    binary=/nix/store/...-handy-0.9.6/Applications/Handy.app/Contents/MacOS/handy
+                                    binary=/usr/local/app-identity/...-handy-0.9.6/Applications/Handy.app/Contents/MacOS/handy
 2026-09-18 10:08:22.206933  [457.621] subject  com.pais.handy
 
 # Dump stored TCC grants and requirements (requires Full Disk Access)
-$ nix run github:natsukium/nix-mac-app-identity#tcc-dump -- handy
-Microphone  com.pais.handy  bundle id  allowed  identifier "com.pais.handy"
+$ nix run github:falkaer/nix-mac-app-identity#tcc-dump -- handy
+Microphone  com.pais.handy  bundle id  allowed  identifier "com.pais.handy" and certificate leaf = H"..."
 ```
 
 ## Limitations
@@ -218,11 +289,16 @@ Microphone  com.pais.handy  bundle id  allowed  identifier "com.pais.handy"
   restricted entitlements cannot be sealed; a `makeBinaryWrapper` stub is a
   Mach-O and is supported. Pass `allowUnsupported = true` to bypass unsupported
   bundles with a warning where possible.
-- Ad-hoc requirements matching `identifier "<id>"` are verified by bundle
-  identifier rather than a cryptographic key; any local process claiming that
-  identifier satisfies the requirement.
-- Switching an existing application to a stabilized identity changes its code
-  requirement, requiring permissions to be granted once upon initial launch.
+- A permission granted to an application reaches everything that application
+  runs, however it is signed.
+- An application whose main executable execs a sibling runs from the install,
+  whose path changes with every version: a Dock item kept from the running
+  application points at the old one after an update. One dragged from
+  `/Applications/Nix Signed Apps` does not.
+- A use of `app` or `program` that only the activation script names is not
+  found: the activation script cannot be part of the closure it is built from.
+- Switching an application to this identity, or replacing the key, changes its
+  code requirement, requiring permissions to be granted once more.
 
 ## Development
 
