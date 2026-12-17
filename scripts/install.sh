@@ -62,14 +62,13 @@ for ((i = 0; i < count; i++)); do
   mapfile -t executables < <(jq -r ".apps[$i].executables[]" "$manifest")
 
   emitRequirement "$id" "$work/requirement.bin" "$certHash"
-  echo "$name: signing as \"$id\""
   # Nested Mach-Os inherit neither identifier nor requirement from the main
   # scope, so each is named to rcodesign.
   scoped=()
   for exe in "${executables[@]}"; do
     scoped+=(--binary-identifier "$exe:$id" --code-requirements-file "$exe:$work/requirement.bin")
   done
-  rcodesign sign \
+  quietly rcodesign sign \
     --pem-file "$key" \
     --timestamp-url none \
     --binary-identifier "$id" \

@@ -1531,7 +1531,7 @@ in
         }
         activate() {
           : > launchctl.log
-          PATH=${activation.path} ${activation.bash} ${scripts}/activate.sh plan.json > activate.log
+          PATH=${activation.path} ${activation.bash} ${scripts}/activate.sh plan.json > activate.log 2>&1
         }
 
         plan ${identity}
@@ -1551,6 +1551,12 @@ in
         requiresIdentity "$dest/Applications/Demo.app" com.example.demo
         requiresIdentity "$top/apps/Demo.app" com.example.demo
         requiresIdentity "$top/libexec/tool" tool
+        # One line says what is signed, and nothing else is printed.
+        if [ "$(cat activate.log)" != "app-identity: signing Demo.app tool" ]; then
+          echo "the activation printed more than the one line:" >&2
+          cat activate.log >&2
+          exit 1
+        fi
         # In its own domain, a running job that depends on something installed
         # anew is restarted, and a stopped one is started only when an app it
         # depends on was installed for the first time.
@@ -1565,7 +1571,7 @@ in
 
         # Nothing changed, so nothing is signed or restarted.
         activate
-        if grep -q kickstart launchctl.log || grep -q -e installing -e copying -e signing activate.log; then
+        if grep -q kickstart launchctl.log || [ -s activate.log ]; then
           echo "an activation that changed nothing did work:" >&2
           cat activate.log launchctl.log >&2
           exit 1

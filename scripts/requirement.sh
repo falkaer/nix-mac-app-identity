@@ -62,6 +62,18 @@ designatedOf() {
     head -1
 }
 
+# Runs rcodesign, keeping its progress output to show only if it fails.
+quietly() {
+  local log
+  log=$(mktemp)
+  if ! "$@" >"$log" 2>&1; then
+    cat "$log" >&2
+    rm -f "$log"
+    return 1
+  fi
+  rm -f "$log"
+}
+
 # SHA-1 of the certificate in a PEM file, as bare lowercase hex.
 certificateHash() {
   openssl x509 -in "$1" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f'

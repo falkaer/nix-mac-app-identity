@@ -63,11 +63,9 @@ refreshJob() {
   state=$(printf '%s\n' "$output" | sed -n 's/^\tstate = //p')
   pid=$(printf '%s\n' "$output" | sed -n 's/^\tpid = //p')
   if [[ $pid =~ ^[1-9][0-9]*$ ]]; then
-    echo "app-identity: restarting $target"
     launchctlFor "$domain" "$user" kickstart -k "$target"
   elif [[ -z $pid && ($state == "not running" || $state == "spawn scheduled") ]]; then
     if [ -n "$startIfStopped" ]; then
-      echo "app-identity: starting $target"
       launchctlFor "$domain" "$user" kickstart "$target"
     fi
   else
@@ -88,6 +86,28 @@ launchctlFor() {
 
 mkdir -p "$installRoot" "$applications" "$programRoot/.state"
 
+# The one line printed: everything about to be signed, worked out before any
+# of it is, so it is said once.
+pending=()
+for ((i = 0; i < $(jq '.apps | length' "$plan"); i++)); do
+  manifest=$(jq -r ".apps[$i].manifest" "$plan")
+  dest=$(jq -r ".apps[$i].dest" "$plan")
+  if [ "$(cat "$dest/.app-identity" 2>/dev/null)" != "$manifest
+$certHash" ]; then
+    mapfile -t -O "${#pending[@]}" pending < <(jq -r '.apps[] | select(.mode == "sign") | .path | split("/") | last' "$manifest/manifest.json")
+  fi
+done
+for ((i = 0; i < $(jq '.programs | length' "$plan"); i++)); do
+  name=$(jq -r ".programs[$i].name" "$plan")
+  if [ "$(cat "$programRoot/.state/$name" 2>/dev/null)" != "$(jq -r ".programs[$i].source" "$plan")
+$certHash" ]; then
+    pending+=("$name")
+  fi
+done
+if [ ${#pending[@]} -gt 0 ]; then
+  echo "app-identity: signing ${pending[*]}"
+fi
+
 declare -A wantedDest=() wantedApp=() appSource=() changed=() created=()
 
 appCount=$(jq '.apps | length' "$plan")
@@ -99,7 +119,6 @@ for ((i = 0; i < appCount; i++)); do
   marker="$manifest
 $certHash"
   if [ "$(cat "$dest/.app-identity" 2>/dev/null)" != "$marker" ]; then
-    echo "app-identity: installing $dest"
     [ -e "$dest" ] || created["app:$dest"]=1
     bash "$scripts/install.sh" "$manifest/manifest.json" "$key" "$dest" "$installRoot"
     count=$(jq '.apps | length' "$manifest/manifest.json")
@@ -127,7 +146,6 @@ $certHash"
     stamp="$applications/.$name.source"
     if [ ! -d "$applications/$name" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$dest
 $certHash" ]; then
-      echo "app-identity: copying $name to $applications"
       rm -rf "$applications/.$name.new" "$applications/.$name.old"
       rsync --archive "$bundle/" "$applications/.$name.new/"
       if [ -e "$applications/$name" ]; then
@@ -146,7 +164,6 @@ for bundle in "$applications"/*.app; do
   [ -e "$bundle" ] || continue
   name=$(basename "$bundle")
   [ -n "${wantedApp[$name]-}" ] && continue
-  echo "app-identity: removing $bundle"
   rm -rf "$bundle" "$applications/.$name.source"
 done
 
@@ -158,7 +175,6 @@ for dir in "$installRoot"/* "$installRoot"/.install.*; do
   [ -n "${wantedDest[$dir]-}" ] && continue
   from=$(head -n1 "$dir/.app-identity" 2>/dev/null || true)
   if [ -z "$from" ] || [ ! -e "$from" ]; then
-    echo "app-identity: removing $dir"
     chmod -R u+w "$dir"
     rm -rf "$dir"
   fi
@@ -185,7 +201,6 @@ for path in "$programRoot"/*; do
   [ -e "$path" ] || continue
   name=$(basename "$path")
   [ -n "${wantedProgram[$name]-}" ] && continue
-  echo "app-identity: removing $path"
   rm -f "$path" "$programRoot/.state/$name"
 done
 

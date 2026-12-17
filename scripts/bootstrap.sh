@@ -15,7 +15,6 @@ for ((i = 0; i < count; i++)); do
   path=$(jq -r ".programs[$i].path" "$plan")
   [ -e "$path" ] && continue
   source=$(jq -r ".programs[$i].source" "$plan")
-  echo "app-identity: installing $(basename "$path") unsigned until the signing key is provisioned"
   mkdir -p "$(dirname "$path")"
   cp "$source" "$path.bootstrap"
   chmod 555 "$path.bootstrap"

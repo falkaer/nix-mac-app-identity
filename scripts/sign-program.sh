@@ -40,8 +40,7 @@ trap 'rm -rf "$work"' EXIT
 cp "$source" "$work/program"
 chmod u+w "$work/program"
 emitRequirement "$id" "$work/requirement.bin" "$certHash"
-echo "$id: signing $source"
-rcodesign sign \
+quietly rcodesign sign \
   --pem-file "$key" \
   --timestamp-url none \
   --binary-identifier "$id" \
