@@ -1442,7 +1442,7 @@ in
         }
 
         plan true
-        bash ${scripts}/permissions.sh plan.json 2> warnings.log
+        PATH=${activation.path} ${activation.bash} ${scripts}/permissions.sh plan.json 2> warnings.log
         sort warnings.log > got
         sort > want <<EOF
         warning: app-identity: Keyed.app does not have Accessibility; grant it to $top/apps/Keyed.app
@@ -1455,7 +1455,7 @@ in
         fi
 
         chmod 000 user.db
-        bash ${scripts}/permissions.sh plan.json 2> warnings.log
+        PATH=${activation.path} ${activation.bash} ${scripts}/permissions.sh plan.json 2> warnings.log
         grep -qF "permissions declared for Keyed.app tool are unchecked" warnings.log
         grep -qF "needs Full Disk Access" warnings.log
         if grep -qF "does not have" warnings.log; then
@@ -1464,7 +1464,7 @@ in
         fi
 
         plan false
-        bash ${scripts}/permissions.sh plan.json 2> warnings.log
+        PATH=${activation.path} ${activation.bash} ${scripts}/permissions.sh plan.json 2> warnings.log
         if [ -s warnings.log ]; then
           echo "with nothing declared, the check still warned:" >&2
           cat warnings.log >&2
@@ -1531,12 +1531,12 @@ in
         }
         activate() {
           : > launchctl.log
-          bash ${scripts}/activate.sh plan.json > activate.log
+          PATH=${activation.path} ${activation.bash} ${scripts}/activate.sh plan.json > activate.log
         }
 
         plan ${identity}
         # Before the key exists, a program gets an unsigned copy at its path.
-        bash ${scripts}/bootstrap.sh plan.json > /dev/null
+        PATH=${activation.path} ${activation.bash} ${scripts}/bootstrap.sh plan.json > /dev/null
         cmp "$top/libexec/tool" ${daemon}/bin/daemon
 
         # As launchd has them once the generation's plists are loaded: the agent
@@ -1613,7 +1613,7 @@ in
 
         # Without the key, activation fails rather than leaving things unsigned.
         plan "$top/missing.pem"
-        if bash ${scripts}/activate.sh plan.json 2> stderr.log; then
+        if PATH=${activation.path} ${activation.bash} ${scripts}/activate.sh plan.json 2> stderr.log; then
           echo "the activation succeeded without a key" >&2
           exit 1
         fi
