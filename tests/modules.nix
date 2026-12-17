@@ -2,9 +2,11 @@
   lib,
   pkgs,
   pkgsLinux,
+  appIdentity,
+  jq,
   runCommand,
   runCommandCC,
-  stabilizeApp,
+  writeText,
 }:
 
 let
@@ -16,10 +18,13 @@ let
     printf '%s' '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>demo</string><key>CFBundleIdentifier</key><string>com.example.demo</string></dict></plist>' \
       > "$app/Contents/Info.plist"
   '';
+  demo = "${fixture}/Applications/Demo.app/Contents/MacOS/demo";
 
-  stabilizedFixture = stabilizeApp fixture;
+  prepared = appIdentity.prepareApp fixture;
 
-  hostOptions = {
+  # Just enough of home-manager and nix-darwin for the modules to evaluate
+  # against.
+  commonOptions = {
     options = {
       lib = lib.mkOption {
         type = lib.types.attrsOf lib.types.attrs;
@@ -31,26 +36,6 @@ let
         default = [ ];
       };
 
-      home.packages = lib.mkOption {
-        type = lib.types.listOf lib.types.package;
-        default = [ ];
-      };
-
-      environment.systemPackages = lib.mkOption {
-        type = lib.types.listOf lib.types.package;
-        default = [ ];
-      };
-
-      targets.darwin.copyApps.enable = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-      };
-
-      targets.darwin.linkApps.enable = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-      };
-
       programs.demo = lib.mkOption {
         type = lib.types.submodule {
           options.pkg = lib.mkOption { type = lib.types.package; };
@@ -60,15 +45,52 @@ let
     };
   };
 
+  darwinOptions = {
+    options = {
+      system.path = lib.mkOption { type = lib.types.package; };
+
+      system.build = lib.mkOption {
+        type = lib.types.attrsOf lib.types.package;
+        default = { };
+      };
+
+      system.primaryUser = lib.mkOption {
+        type = lib.types.str;
+        default = "alice";
+      };
+
+      system.activationScripts = lib.mkOption {
+        type = lib.types.attrsOf (
+          lib.types.submodule {
+            options.text = lib.mkOption {
+              type = lib.types.lines;
+              default = "";
+            };
+          }
+        );
+        default = { };
+      };
+
+      home-manager.users = lib.mkOption {
+        type = lib.types.attrsOf lib.types.raw;
+        default = { };
+      };
+    };
+  };
+
   evalHost =
     {
       module,
+      hostOptions ? { },
       packages ? pkgs,
       modules ? [ ],
+      specialArgs ? { },
     }:
     (lib.evalModules {
+      inherit specialArgs;
       modules = [
         module
+        commonOptions
         hostOptions
         { _module.args.pkgs = packages; }
       ]
@@ -76,38 +98,94 @@ let
     }).config;
 
   evalHome = args: evalHost (args // { module = ../modules/home-manager.nix; });
-  evalDarwin = args: evalHost (args // { module = ../modules/darwin.nix; });
+  evalDarwin =
+    args:
+    evalHost (
+      args
+      // {
+        module = ../modules/darwin.nix;
+        hostOptions = darwinOptions;
+      }
+    );
+
+  failedAssertions = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
 
   check =
     name: condition:
     assert condition;
     runCommand name { } "touch $out";
 
-  hmEmpty = evalHome {
+  emptyDir = name: runCommand name { } "mkdir $out";
+
+  home = evalHome {
+    specialArgs.osConfig = {
+      system.appIdentity.keyFile = "/run/secrets/app-identity";
+    };
+  };
+  inherit (home.lib.appIdentity) app program;
+
+  tool = program "tool" demo;
+
+  # Laid out the way home-manager lays out a generation: the agents' plists
+  # under LaunchAgents, each with its domain under LaunchAgentDomains.
+  homeGeneration = runCommand "home-manager-generation" { } ''
+    mkdir -p $out/LaunchAgents $out/LaunchAgentDomains $out/home-path/bin
+    ln -s ${writeText "org.nix-community.home.itsycal.plist" "<string>${(app fixture).installPath}/Applications/Demo.app/Contents/MacOS/demo</string>"} \
+      $out/LaunchAgents/org.nix-community.home.itsycal.plist
+    echo user > $out/LaunchAgentDomains/org.nix-community.home.itsycal.domain
+    ln -s ${app fixture}/share $out/home-path/share
+  '';
+
+  # A daemon that reaches the program only through another package, the way the
+  # nix daemon reaches nix through nix.package.
+  wrapperPackage = runCommand "nix-wrapper" { } ''
+    mkdir -p $out/bin
+    ln -s ${tool} $out/bin/nix-daemon
+  '';
+
+  launchd = runCommand "launchd" { } ''
+    mkdir -p $out/Library/LaunchAgents $out/Library/LaunchDaemons $out/user/Library/LaunchAgents
+    ln -s ${writeText "org.nixos.direct.plist" "<string>${tool}</string>"} \
+      $out/Library/LaunchDaemons/org.nixos.direct.plist
+    ln -s ${writeText "org.nixos.indirect.plist" "<string>${wrapperPackage}/bin/nix-daemon</string>"} \
+      $out/Library/LaunchDaemons/org.nixos.indirect.plist
+    ln -s ${writeText "org.nixos.unrelated.plist" "<string>/usr/bin/true</string>"} \
+      $out/Library/LaunchDaemons/org.nixos.unrelated.plist
+    ln -s ${writeText "org.nixos.kanata.plist" "<string>/usr/bin/sudo</string><string>${tool}</string>"} \
+      $out/user/Library/LaunchAgents/org.nixos.kanata.plist
+  '';
+
+  darwin = evalDarwin {
     modules = [
       {
-        targets.darwin.copyApps.enable = true;
-        targets.darwin.appIdentity.apps = [ ];
+        system.appIdentity.keyFile = "/run/secrets/app-identity";
+        system.path = runCommand "system-path" { } ''
+          mkdir -p $out
+          ln -s ${app fixture}/share $out/share
+        '';
+        system.build = {
+          inherit launchd;
+          etc = emptyDir "etc";
+          applications = emptyDir "applications";
+        };
+        home-manager.users.alice = {
+          home.username = "alice";
+          home.activationPackage = homeGeneration;
+        };
+        # Stands in for sops-nix, which installs its secrets at mkAfter.
+        system.activationScripts.postActivation.text = lib.mkAfter "SECRETS-INSTALLED";
       }
     ];
   };
 
-  hmListed = evalHome {
-    modules = [
-      {
-        targets.darwin.copyApps.enable = true;
-        targets.darwin.appIdentity.apps = [ fixture ];
-      }
-    ];
-  };
+  standalone = evalHome { };
 
-  darwinEmpty = evalDarwin {
-    modules = [ { system.appIdentity.apps = [ ]; } ];
+  linux = evalHome {
+    packages = pkgsLinux;
   };
 
   merged = evalHome {
     modules = [
-      { targets.darwin.copyApps.enable = true; }
       {
         lib.sentinel = {
           marker = true;
@@ -116,57 +194,159 @@ let
     ];
   };
 
-  linuxEmpty = evalHome {
-    packages = pkgsLinux;
-    modules = [ { targets.darwin.copyApps.enable = true; } ];
-  };
-
   submoduleConsumer = evalHome {
     modules = [
-      { targets.darwin.copyApps.enable = true; }
       (
         { config, ... }:
         {
-          programs.demo.pkg = config.lib.appIdentity.stabilizeApp fixture;
+          programs.demo.pkg = config.lib.appIdentity.app fixture;
         }
       )
     ];
   };
+
+  postActivation = darwin.system.activationScripts.postActivation.text;
 in
 {
-  hm-empty = check "hm-empty" (
-    hmEmpty.lib.appIdentity ? stabilizeApp
-    && hmEmpty.lib.appIdentity ? mkAppBundle
-    && hmEmpty.home.packages == [ ]
-  );
-
-  darwin-empty = check "darwin-empty" (
-    darwinEmpty.lib.appIdentity ? stabilizeApp
-    && darwinEmpty.lib.appIdentity ? mkAppBundle
-    && darwinEmpty.environment.systemPackages == [ ]
-  );
-
-  hm-same-derivation = check "hm-same-derivation" (
-    (hmEmpty.lib.appIdentity.stabilizeApp fixture).drvPath == stabilizedFixture.drvPath
-  );
-
-  hm-apps-listed = check "hm-apps-listed" (
-    lib.length hmListed.home.packages == 1
-    && (lib.head hmListed.home.packages).drvPath == stabilizedFixture.drvPath
-  );
-
-  lib-merge = check "lib-merge" (merged.lib.sentinel.marker && merged.lib.appIdentity ? stabilizeApp);
-
-  linux-empty = check "linux-empty" (
-    linuxEmpty.home.packages == [ ]
+  lib-is-exposed = check "lib-is-exposed" (
+    builtins.attrNames home.lib.appIdentity == [
+      "app"
+      "mkAppBundle"
+      "program"
+    ]
     &&
-      builtins.attrNames linuxEmpty.lib.appIdentity == [
+      builtins.attrNames darwin.lib.appIdentity == [
+        "app"
         "mkAppBundle"
-        "stabilizeApp"
+        "program"
       ]
   );
 
+  hm-requires-the-darwin-module = check "hm-requires-the-darwin-module" (
+    failedAssertions home == [ ]
+    && lib.any (lib.hasInfix "nix-darwin module of nix-mac-app-identity is not") (
+      failedAssertions standalone
+    )
+  );
+
+  # Everything comes from the closure: the app used by both the system profile
+  # and a home-manager agent is installed once, the program reached directly and
+  # through another package is signed once, and every job that depends on either
+  # is found, in its own domain, while a job depending on neither is not.
+  plan-is-found-in-the-closure =
+    runCommand "check-plan-is-found-in-the-closure"
+      {
+        nativeBuildInputs = [ jq ];
+        expected = builtins.toJSON {
+          key = "/run/secrets/app-identity";
+          inherit (appIdentity) installRoot applications programRoot;
+          apps = [
+            {
+              manifest = "${prepared.manifest}";
+              dest = prepared.path;
+            }
+          ];
+          programs = [
+            {
+              name = "tool";
+              source = demo;
+              path = "${appIdentity.programRoot}/tool";
+            }
+          ];
+          jobs = [
+            {
+              label = "org.nixos.direct";
+              domain = "system";
+              user = null;
+              needs = [ "program:tool" ];
+            }
+            {
+              label = "org.nixos.indirect";
+              domain = "system";
+              user = null;
+              needs = [ "program:tool" ];
+            }
+            {
+              label = "org.nixos.kanata";
+              domain = "gui";
+              user = "alice";
+              needs = [ "program:tool" ];
+            }
+            {
+              label = "org.nix-community.home.itsycal";
+              domain = "user";
+              user = "alice";
+              needs = [ "app:${prepared.path}" ];
+            }
+          ];
+        };
+        passAsFile = [ "expected" ];
+      }
+      ''
+        if ! diff <(jq -S . "$expectedPath") <(jq -S . ${darwin.system.appIdentity.plan}); then
+          echo "the plan differs from the expected one above" >&2
+          exit 1
+        fi
+        touch $out
+      '';
+
+  # Two different executables cannot share one fixed path, so the plan is not
+  # built rather than one of them silently winning.
+  plan-refuses-two-programs-of-one-name =
+    let
+      root = runCommand "two-programs" { } ''
+        mkdir $out
+        ln -s ${program "tool" demo} $out/a
+        ln -s ${program "tool" "${fixture}/Applications/Demo.app/Contents/Info.plist"} $out/b
+      '';
+    in
+    runCommand "check-plan-refuses-two-programs-of-one-name"
+      {
+        exportReferencesGraph = [
+          "graph0"
+          root
+        ];
+        indexConfig = builtins.toJSON {
+          settings = { };
+          systemJobs = [ ];
+          homes = [ ];
+          graphs = [ "graph0" ];
+          inherit (builtins) storeDir;
+        };
+        passAsFile = [ "indexConfig" ];
+      }
+      ''
+        if ${appIdentity.indexer} "$indexConfigPath" > plan.json 2> stderr.log; then
+          echo "the plan was built, expected it to be refused" >&2
+          exit 1
+        fi
+        grep -qF "two programs are named tool" stderr.log
+        touch $out
+      '';
+
+  # The signing reads a key that sops-nix installs at mkAfter, so it has to come
+  # after that; the unsigned copies of programs come before anything runs.
+  activation-is-ordered-after-secrets = check "activation-is-ordered-after-secrets" (
+    let
+      secrets = lib.strings.match "(.*)SECRETS-INSTALLED(.*)" postActivation;
+    in
+    secrets != null
+    && lib.hasInfix "/activate.sh" (lib.elemAt secrets 1)
+    && !(lib.hasInfix "/activate.sh" (lib.elemAt secrets 0))
+    && lib.hasInfix "/bootstrap.sh" darwin.system.activationScripts.preActivation.text
+  );
+
+  lib-merge = check "lib-merge" (merged.lib.sentinel.marker && merged.lib.appIdentity ? app);
+
+  linux-eval = check "linux-eval" (
+    builtins.attrNames linux.lib.appIdentity == [
+      "app"
+      "mkAppBundle"
+      "program"
+    ]
+  );
+
   submodule-consumer = check "submodule-consumer" (
-    submoduleConsumer.programs.demo.pkg.drvPath == stabilizedFixture.drvPath
+    submoduleConsumer.programs.demo.pkg.drvPath == prepared.stabilized.drvPath
   );
 }

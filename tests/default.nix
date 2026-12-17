@@ -1,28 +1,41 @@
 {
   lib,
+  activation,
   cctools,
+  jq,
   libplist,
   libxml2,
   makeBinaryWrapper,
   mkAppBundle,
+  openssl,
   perl,
+  prepareApp,
   rcodesign,
   rsync,
   runCommand,
   runCommandCC,
   shellcheck,
-  stabilizeApp,
   writeScript,
 }:
 
 let
-  scriptTools = [
+  analyzeTools = [
+    jq
     libplist.bin
     libxml2.bin
     perl
     rcodesign
     rsync
   ];
+  installTools = analyzeTools ++ [ openssl ];
+  inherit (activation) scripts;
+
+  # Not secret: test identities, each a key and its self-signed code-signing
+  # certificate.
+  identity = ./identity.pem;
+  otherIdentity = ./other-identity.pem;
+
+  storePrefixLength = lib.stringLength builtins.storeDir + 34;
 
   infoPlist =
     {
@@ -327,14 +340,40 @@ let
         ''}
       '';
 
-  # rcodesign decodes the stored requirement back to the text form csreq -t
-  # prints, so a check can assert on what a reader would see rather than on a
-  # blob.
-  designated = ''
-    designated() {
-      rcodesign print-signature-info "$1" \
-        | sed -n "s/^ *- 'designated([0-9]*): [0-9]*: \(.*\);'$/\1/p" \
-        | head -1
+  # The signed install of a package. The check's own output is the install
+  # path: named like the package, it has the same length as the package's store
+  # path, which is what an install path has to have.
+  install =
+    {
+      arg,
+      key ? identity,
+    }:
+    let
+      package = if lib.isDerivation arg then arg else arg.package;
+    in
+    runCommand
+      (builtins.unsafeDiscardStringContext (builtins.substring storePrefixLength (-1) package.outPath))
+      {
+        nativeBuildInputs = installTools;
+      }
+      ''
+        bash ${scripts}/install.sh ${(prepareApp arg).manifest}/manifest.json ${key} "$out" "$PWD"
+      '';
+
+  # Asserts the requirement a reader would see for one file, so every check that
+  # names a Mach-O inside a bundle says the same thing about it.
+  requiresIdentity = ''
+    source ${scripts}/requirement.sh
+    certHash=$(certificateHash ${identity})
+    requiresIdentity() {
+      local got want
+      got=$(designatedOf "$1")
+      want=$(requirementText "$2" "$certHash")
+      if [ "$got" != "$want" ]; then
+        echo "expected $1 to be signed under: $want" >&2
+        echo "but it decoded to: $got" >&2
+        exit 1
+      fi
     }
   '';
 
@@ -344,21 +383,10 @@ let
     }
   '';
 
-  # Asserts the requirement a reader would see for one file, so every check that
-  # names a Mach-O inside a bundle says the same thing about it.
-  requiresIdentifier = ''
-    ${designated}
-    requiresIdentifier() {
-      local got want
-      got=$(designated "$1")
-      want="identifier \"$2\""
-      if [ "$got" != "$want" ]; then
-        echo "expected $1 to be signed under: $want" >&2
-        echo "but it decoded to: $got" >&2
-        exit 1
-      fi
-    }
-  '';
+  checkTools = [
+    openssl
+    rcodesign
+  ];
 
   # A refusal has no passing form to build, so it is driven from a check that
   # runs the script itself and requires both a failure and the stated reasons: a
@@ -368,15 +396,15 @@ let
       name,
       reason,
       pkg,
-      outName ? "stabilized",
+      outName ? "work",
     }:
     runCommand "check-stabilize-refuses-${name}"
       {
-        nativeBuildInputs = scriptTools;
+        nativeBuildInputs = analyzeTools;
       }
       ''
-        if bash ${../scripts/stabilize.sh} ${pkg} "$PWD/${outName}" > stdout.log 2> stderr.log; then
-          echo "the build succeeded, expected it to be refused" >&2
+        if bash ${scripts}/analyze.sh ${pkg} "$PWD/${outName}" "$PWD/manifest.json" > stdout.log 2> stderr.log; then
+          echo "the analysis succeeded, expected it to be refused" >&2
           exit 1
         fi
         for want in ${lib.escapeShellArgs (lib.toList reason)}; do
@@ -396,17 +424,19 @@ let
     let
       name = "Pad${lib.toUpper suffix}";
       identifier = "com.example.${suffix}";
-      stabilized = stabilizeApp (mkPkg {
-        inherit name identifier;
-      });
+      installed = install {
+        arg = mkPkg {
+          inherit name identifier;
+        };
+      };
     in
     runCommand "check-requirement-names-${identifier}"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
-        ${requiresIdentifier}
-        requiresIdentifier "${stabilized}/Applications/${name}.app" "${identifier}"
+        ${requiresIdentity}
+        requiresIdentity "${installed}/Applications/${name}.app" "${identifier}"
         touch $out
       '';
 
@@ -457,7 +487,7 @@ let
     dotDotExecutable = true;
     linkedHelper = true;
   };
-  wrappedStabilized = stabilizeApp wrappedPkg;
+  wrappedInstalled = install { arg = wrappedPkg; };
 
   longName = "test-pkg-" + lib.concatStrings (lib.replicate 66 "abc");
   longNamePkg =
@@ -471,6 +501,13 @@ let
       ''
         mkdir -p "$out/Applications" "$bin"
       '';
+
+  # A package with no reference to its own store path, so a check can lay out a
+  # copy of it anywhere.
+  plainPkg = mkPkg {
+    name = "Demo";
+    identifier = "com.example.demo";
+  };
 in
 {
   shellcheck =
@@ -479,7 +516,8 @@ in
         nativeBuildInputs = [ shellcheck ];
       }
       ''
-        shellcheck ${../scripts}/*.sh
+        cd ${../scripts}
+        shellcheck -x *.sh
         touch $out
       '';
 
@@ -496,11 +534,11 @@ in
         inherit name identifier;
         binaryPlist = true;
       };
-      stabilized = stabilizeApp pkg;
+      installed = install { arg = pkg; };
     in
     runCommand "check-identifier-is-read-from-a-binary-plist"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
         # Guards the fixture: read out of an XML plist this check proves nothing.
@@ -509,8 +547,8 @@ in
           exit 1
         fi
 
-        ${requiresIdentifier}
-        requiresIdentifier "${stabilized}/Applications/${name}.app" "${identifier}"
+        ${requiresIdentity}
+        requiresIdentity "${installed}/Applications/${name}.app" "${identifier}"
         touch $out
       '';
 
@@ -523,15 +561,15 @@ in
           identifier = "com.example.stable";
           inherit marker;
         };
-      a = stabilizeApp (pkg 0);
-      b = stabilizeApp (pkg 1);
+      a = install { arg = pkg 0; };
+      b = install { arg = pkg 1; };
     in
     runCommand "check-requirement-survives-a-content-change"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
-        ${requiresIdentifier}
+        ${requiresIdentity}
         exe=Contents/MacOS/Stable
         if cmp -s "${a}/Applications/Stable.app/$exe" "${b}/Applications/Stable.app/$exe"; then
           echo "the two builds are byte-identical, so this proves nothing" >&2
@@ -541,19 +579,82 @@ in
         # Comparing the two against each other is not enough: a build that wrote
         # no designated requirement at all gives two empty strings that match.
         for app in "${a}" "${b}"; do
-          requiresIdentifier "$app/Applications/Stable.app" com.example.stable
+          requiresIdentity "$app/Applications/Stable.app" com.example.stable
         done
+        touch $out
+      '';
+
+  requirement-names-the-certificate =
+    let
+      pkg = mkPkg {
+        name = "Keyed";
+        identifier = "com.example.keyed";
+      };
+      mine = install { arg = pkg; };
+      other = install {
+        arg = pkg;
+        key = otherIdentity;
+      };
+    in
+    runCommand "check-requirement-names-the-certificate"
+      {
+        nativeBuildInputs = checkTools;
+      }
+      ''
+        source ${scripts}/requirement.sh
+        mineHash=$(certificateHash ${identity})
+        otherHash=$(certificateHash ${otherIdentity})
+        if [ "$mineHash" = "$otherHash" ]; then
+          echo "the two test identities share a certificate, so this proves nothing" >&2
+          exit 1
+        fi
+        # The same bundle signed with another key has to come out under a
+        # requirement naming that key's certificate, not the first one's.
+        got=$(designatedOf "${mine}/Applications/Keyed.app")
+        if [ "$got" != "$(requirementText com.example.keyed "$mineHash")" ]; then
+          echo "signed with the test identity, the requirement decoded to: $got" >&2
+          exit 1
+        fi
+        got=$(designatedOf "${other}/Applications/Keyed.app")
+        if [ "$got" != "$(requirementText com.example.keyed "$otherHash")" ]; then
+          echo "signed with the other identity, the requirement decoded to: $got" >&2
+          exit 1
+        fi
+        touch $out
+      '';
+
+  # Asks macOS's own verifier, which is what decides whether a grant matches:
+  # rcodesign decoding the requirement it wrote back to text does not prove the
+  # platform reads it the same way.
+  platform-checks-the-requirement =
+    runCommand "check-platform-checks-the-requirement"
+      {
+        nativeBuildInputs = checkTools;
+        __impureHostDeps = [ "/usr/bin/codesign" ];
+      }
+      ''
+        source ${scripts}/requirement.sh
+        app="${wrappedInstalled}/Applications/Wrapped.app"
+        mine=$(requirementText com.example.wrapped "$(certificateHash ${identity})")
+        other=$(requirementText com.example.wrapped "$(certificateHash ${otherIdentity})")
+        /usr/bin/codesign --verify --strict -R="$mine" "$app"
+        /usr/bin/codesign --verify --strict -R="$mine" "$app/Contents/MacOS/.Wrapped-wrapped"
+        /usr/bin/codesign --verify --strict -R="$mine" "$app/Contents/MacOS/helpers/tool"
+        if /usr/bin/codesign --verify --strict -R="$other" "$app" 2>/dev/null; then
+          echo "the bundle satisfies a requirement naming another certificate" >&2
+          exit 1
+        fi
         touch $out
       '';
 
   wrapped-executable-is-signed-under-the-identifier =
     runCommand "check-wrapped-executable-is-signed-under-the-identifier"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
         src="${wrappedPkg}/Applications/Wrapped.app"
-        app="${wrappedStabilized}/Applications/Wrapped.app"
+        app="${wrappedInstalled}/Applications/Wrapped.app"
 
         # Guards the fixture: without a wrapper stub execing a hidden sibling,
         # nothing here is the case the check is about.
@@ -562,9 +663,9 @@ in
           exit 1
         fi
 
-        ${requiresIdentifier}
+        ${requiresIdentity}
         ${codeIdentifier}
-        requiresIdentifier "$app/Contents/MacOS/.Wrapped-wrapped" com.example.wrapped
+        requiresIdentity "$app/Contents/MacOS/.Wrapped-wrapped" com.example.wrapped
 
         # Unscoped, rcodesign names a nested Mach-O after its own file, which is
         # what the wrapped executable was identified by before it was given a scope.
@@ -574,12 +675,12 @@ in
           exit 1
         fi
 
-        if grep -rlaF "${wrappedPkg}" "${wrappedStabilized}"; then
+        if grep -rlaF "${wrappedPkg}" "${wrappedInstalled}"; then
           echo "the files above still name the unsigned source, so the stub execs into it" >&2
           exit 1
         fi
         if ! grep -qaF "$app/Contents/MacOS/.Wrapped-wrapped" "$app/Contents/MacOS/Wrapped"; then
-          echo "the stub does not name the stabilized .Wrapped-wrapped" >&2
+          echo "the stub does not name the installed .Wrapped-wrapped" >&2
           exit 1
         fi
 
@@ -590,13 +691,13 @@ in
   nested-helper-is-signed-under-the-identifier =
     runCommand "check-nested-helper-is-signed-under-the-identifier"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
-        app="${wrappedStabilized}/Applications/Wrapped.app"
-        ${requiresIdentifier}
-        requiresIdentifier "$app/Contents/MacOS/helpers/tool" com.example.wrapped
-        grep -qaF "${wrappedStabilized}" "$app/Contents/MacOS/helpers/tool"
+        app="${wrappedInstalled}/Applications/Wrapped.app"
+        ${requiresIdentity}
+        requiresIdentity "$app/Contents/MacOS/helpers/tool" com.example.wrapped
+        grep -qaF "${wrappedInstalled}" "$app/Contents/MacOS/helpers/tool"
         "$app/Contents/MacOS/helpers/tool"
         touch $out
       '';
@@ -604,13 +705,13 @@ in
   dot-dot-and-linked-helpers-are-signed-under-the-identifier =
     runCommand "check-dot-dot-and-linked-helpers-are-signed-under-the-identifier"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
-        app="${wrappedStabilized}/Applications/Wrapped.app"
-        ${requiresIdentifier}
-        requiresIdentifier "$app/Contents/MacOS/..dotdot" com.example.wrapped
-        requiresIdentifier "$app/Contents/Resources/realhelper" com.example.wrapped
+        app="${wrappedInstalled}/Applications/Wrapped.app"
+        ${requiresIdentity}
+        requiresIdentity "$app/Contents/MacOS/..dotdot" com.example.wrapped
+        requiresIdentity "$app/Contents/Resources/realhelper" com.example.wrapped
         "$app/Contents/MacOS/linked"
         touch $out
       '';
@@ -618,11 +719,11 @@ in
   nested-bundle-keeps-its-own-identifier =
     runCommand "check-nested-bundle-keeps-its-own-identifier"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
         ${codeIdentifier}
-        got=$(codeIdentifier "${wrappedStabilized}/Applications/Wrapped.app/Contents/MacOS/Extra.plugin/Contents/MacOS/Extra")
+        got=$(codeIdentifier "${wrappedInstalled}/Applications/Wrapped.app/Contents/MacOS/Extra.plugin/Contents/MacOS/Extra")
         if [ "$got" != com.example.plugin ]; then
           echo "a nested bundle is signed by rcodesign under its own identifier," >&2
           echo "but Extra came out as: $got" >&2
@@ -638,33 +739,35 @@ in
         identifier = "com.example.resourced";
         binaryResource = true;
       };
-      stabilized = stabilizeApp pkg;
+      installed = install { arg = pkg; };
     in
     runCommand "check-binary-resource-is-left-alone" { } ''
       # A format with its own checksums is corrupted by a byte rewrite and the
       # outer seal cannot repair it, so it has to come through untouched.
-      cmp "${stabilized}/Applications/Resourced.app/Contents/Resources/blob.bin" \
+      cmp "${installed}/Applications/Resourced.app/Contents/Resources/blob.bin" \
           "${pkg}/Applications/Resourced.app/Contents/Resources/blob.bin"
       touch $out
     '';
 
   empty-identifier-bundle-is-left-to-rcodesign =
     let
-      stabilized = stabilizeApp (mkPkg {
-        name = "Hosting";
-        identifier = "com.example.hosting";
-        emptyIdentifierBundle = true;
-      });
+      installed = install {
+        arg = mkPkg {
+          name = "Hosting";
+          identifier = "com.example.hosting";
+          emptyIdentifierBundle = true;
+        };
+      };
     in
     runCommand "check-empty-identifier-bundle-is-left-to-rcodesign"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
-        app="${stabilized}/Applications/Hosting.app"
-        ${requiresIdentifier}
+        app="${installed}/Applications/Hosting.app"
+        ${requiresIdentity}
         ${codeIdentifier}
-        requiresIdentifier "$app/Contents/MacOS/Hosting" com.example.hosting
+        requiresIdentity "$app/Contents/MacOS/Hosting" com.example.hosting
 
         # An empty CFBundleIdentifier is still one to rcodesign, so the
         # directory is a nested bundle it signs rather than a tree to scope.
@@ -678,42 +781,46 @@ in
 
   shallow-framework-is-left-to-rcodesign =
     let
-      stabilized = stabilizeApp (mkPkg {
-        name = "Framed";
-        identifier = "com.example.framed";
-        binaryWrapper = true;
-        shallowFramework = true;
-      });
+      installed = install {
+        arg = mkPkg {
+          name = "Framed";
+          identifier = "com.example.framed";
+          binaryWrapper = true;
+          shallowFramework = true;
+        };
+      };
     in
     runCommand "check-shallow-framework-is-left-to-rcodesign"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
-        ${requiresIdentifier}
-        requiresIdentifier "${stabilized}/Applications/Framed.app/Contents/MacOS/.Framed-wrapped" com.example.framed
+        ${requiresIdentity}
+        requiresIdentity "${installed}/Applications/Framed.app/Contents/MacOS/.Framed-wrapped" com.example.framed
         touch $out
       '';
 
   vendor-signature-is-judged-by-the-main-executable =
     let
-      stabilized = stabilizeApp (mkPkg {
-        name = "Mixed";
-        identifier = "com.example.mixed";
-        binaryWrapper = true;
-        nestedHelper = true;
-        teamSigned = "helper";
-      });
+      installed = install {
+        arg = mkPkg {
+          name = "Mixed";
+          identifier = "com.example.mixed";
+          binaryWrapper = true;
+          nestedHelper = true;
+          teamSigned = "helper";
+        };
+      };
     in
     runCommand "check-vendor-signature-is-judged-by-the-main-executable"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
         # A helper carrying someone else's team signature must not make the app
         # look vendor-signed and leave its wrapper at a cdhash requirement.
-        ${requiresIdentifier}
-        requiresIdentifier "${stabilized}/Applications/Mixed.app/Contents/MacOS/.Mixed-wrapped" com.example.mixed
+        ${requiresIdentity}
+        requiresIdentity "${installed}/Applications/Mixed.app/Contents/MacOS/.Mixed-wrapped" com.example.mixed
         touch $out
       '';
 
@@ -725,11 +832,11 @@ in
         selfReference = true;
         teamSigned = "main";
       };
-      stabilized = stabilizeApp pkg;
+      installed = install { arg = pkg; };
     in
     runCommand "check-vendor-signed-app-is-left-untouched" { } ''
       src="${pkg}/Applications/Vendored.app"
-      app="${stabilized}/Applications/Vendored.app"
+      app="${installed}/Applications/Vendored.app"
       cd "$app/Contents/MacOS"
       find . -type f -print0 | while IFS= read -r -d "" f; do
         cmp "$f" "$src/Contents/MacOS/$f"
@@ -749,14 +856,16 @@ in
         selfReference = true;
         nestedHelper = true;
       };
-      stabilized = stabilizeApp {
-        package = pkg;
-        allowUnsupported = true;
+      installed = install {
+        arg = {
+          package = pkg;
+          allowUnsupported = true;
+        };
       };
     in
     runCommand "check-script-in-macos-is-left-alone" { } ''
       src="${pkg}/Applications/Scripted.app"
-      app="${stabilized}/Applications/Scripted.app"
+      app="${installed}/Applications/Scripted.app"
       if [ -e "$app/Contents/_CodeSignature" ]; then
         echo "a bundle whose Contents/MacOS holds a script cannot be sealed by any" >&2
         echo "signer, so it must come through untouched rather than half-signed" >&2
@@ -775,13 +884,15 @@ in
         name = "Anonscript";
         scriptExecutable = true;
       };
-      stabilized = stabilizeApp {
-        package = pkg;
-        allowUnsupported = true;
+      installed = install {
+        arg = {
+          package = pkg;
+          allowUnsupported = true;
+        };
       };
     in
     runCommand "check-identifier-less-script-bundle-is-passed-through" { } ''
-      app="${stabilized}/Applications/Anonscript.app"
+      app="${installed}/Applications/Anonscript.app"
       # The identifier is only required of a bundle that gets signed, so a
       # passed-through one must not be refused for missing it.
       if [ -e "$app/Contents/_CodeSignature" ]; then
@@ -795,17 +906,19 @@ in
 
   unresolvable-link-is-passed-through-when-unsupported-is-allowed =
     let
-      stabilized = stabilizeApp {
-        package = mkPkg {
-          name = "Dangling";
-          identifier = "com.example.dangling";
-          danglingLink = true;
+      installed = install {
+        arg = {
+          package = mkPkg {
+            name = "Dangling";
+            identifier = "com.example.dangling";
+            danglingLink = true;
+          };
+          allowUnsupported = true;
         };
-        allowUnsupported = true;
       };
     in
     runCommand "check-unresolvable-link-is-passed-through" { } ''
-      app="${stabilized}/Applications/Dangling.app"
+      app="${installed}/Applications/Dangling.app"
       if [ -e "$app/Contents/_CodeSignature" ]; then
         echo "expected the bundle to come through unsigned" >&2
         exit 1
@@ -819,17 +932,19 @@ in
 
   duplicate-bin-entry-becomes-a-link =
     let
-      stabilized = stabilizeApp (mkPkg {
+      pkg = mkPkg {
         name = "Duped";
         identifier = "com.example.duped";
         duplicateInBin = true;
-      });
+      };
+      installed = install { arg = pkg; };
+      prepared = prepareApp pkg;
     in
     runCommand "check-duplicate-bin-entry-becomes-a-link" { } ''
-      link="${stabilized}/bin/Duped"
+      link="${installed}/bin/Duped"
       if [ ! -L "$link" ]; then
         echo "bin/Duped stayed a copy; a second copy of the bundle executable is" >&2
-        echo "identified by its own store path, so the grant would not reach it" >&2
+        echo "identified by its own path, so the grant would not reach it" >&2
         exit 1
       fi
       target=$(readlink "$link")
@@ -838,22 +953,33 @@ in
         echo "bin/Duped links to $target, expected $want" >&2
         exit 1
       fi
+      # What a profile gets runs the signed install.
+      if [ "$(readlink "${prepared.stabilized}/bin/Duped")" != "${prepared.path}/bin/Duped" ]; then
+        echo "the profile's bin/Duped does not point into the install" >&2
+        exit 1
+      fi
+      if [ -e "${prepared.stabilized}/Applications" ]; then
+        echo "the profile's package carries an unsigned .app" >&2
+        exit 1
+      fi
       touch $out
     '';
 
   self-referencing-duplicate-is-not-an-escape =
     let
-      stabilized = stabilizeApp (mkPkg {
-        name = "Selfref";
-        identifier = "com.example.selfref";
-        selfReference = true;
-        duplicateInBin = true;
-      });
+      installed = install {
+        arg = mkPkg {
+          name = "Selfref";
+          identifier = "com.example.selfref";
+          selfReference = true;
+          duplicateInBin = true;
+        };
+      };
     in
     runCommand "check-self-referencing-duplicate-is-not-an-escape" { } ''
       # A duplicate binary in bin/ pointing to the old store path becomes a symlink,
       # so it should not be treated as an illegal escape reference.
-      link="${stabilized}/bin/Selfref"
+      link="${installed}/bin/Selfref"
       if [ ! -L "$link" ]; then
         echo "bin/Selfref stayed a copy" >&2
         exit 1
@@ -861,18 +987,41 @@ in
       touch $out
     '';
 
-  long-output-name-is-refused-at-eval =
+  # The longest store path a derivation can have still gets an install path of
+  # its own length.
+  install-path-matches-the-store-path-in-length =
     let
-      acceptsOut = (builtins.tryEval (stabilizeApp longNamePkg).outPath).success;
-      acceptsBin = (builtins.tryEval (stabilizeApp longNamePkg.bin).outPath).success;
+      cases =
+        map
+          (package: {
+            inherit package;
+            inherit (prepareApp package) path;
+          })
+          [
+            plainPkg
+            longNamePkg
+            longNamePkg.bin
+          ];
     in
-    assert lib.assertMsg (lib.stringLength longName == 207)
-      "the fixture name is ${toString (lib.stringLength longName)} characters, not the 207 this is about";
-    assert lib.assertMsg acceptsOut "a 207-character output name has to be accepted";
-    assert lib.assertMsg (
-      !acceptsBin
-    ) "a 211-character output name cannot be reproduced, so it has to be refused at eval time";
-    runCommand "check-long-output-name-is-refused-at-eval" { } "touch $out";
+    assert lib.assertMsg (lib.stringLength longNamePkg.bin.outPath == 255)
+      "the fixture's bin output is ${toString (lib.stringLength longNamePkg.bin.outPath)} characters, not the longest store path";
+    assert lib.all (case: lib.stringLength case.path == lib.stringLength case.package.outPath) cases;
+    runCommand "check-install-path-matches-the-store-path-in-length" { } "touch $out";
+
+  install-refuses-a-path-of-another-length =
+    runCommand "check-install-refuses-a-path-of-another-length"
+      {
+        nativeBuildInputs = installTools;
+      }
+      ''
+        if bash ${scripts}/install.sh ${(prepareApp plainPkg).manifest}/manifest.json ${identity} \
+            "$PWD/short" "$PWD" > stdout.log 2> stderr.log; then
+          echo "the install succeeded, expected it to be refused" >&2
+          exit 1
+        fi
+        grep -qF "differ in length" stderr.log
+        touch $out
+      '';
 
   stabilize-refuses-an-escaping-binary = refusesToStabilize {
     name = "an-escaping-binary";
@@ -914,16 +1063,6 @@ in
     name = "a-package-without-an-app";
     reason = "has no .app under Applications";
     pkg = daemon;
-  };
-
-  stabilize-refuses-a-bundle-reference-when-lengths-differ = refusesToStabilize {
-    name = "a-bundle-reference-when-lengths-differ";
-    reason = "differ in length";
-    pkg = mkPkg {
-      name = "Lengths";
-      identifier = "com.example.lengths";
-      selfReference = true;
-    };
   };
 
   stabilize-refuses-a-broken-nested-bundle = refusesToStabilize {
@@ -1046,7 +1185,7 @@ in
     };
   };
 
-  # The out path the script is given ends in .app here, so the bundle a sealed
+  # The copy the analysis works on ends in .app here, so the bundle a sealed
   # path is measured against cannot be the first ".app/" in it.
   stabilize-refuses-sealed-only-under-a-dot-app-out = refusesToStabilize {
     name = "sealed-only-under-a-dot-app-out";
@@ -1121,13 +1260,17 @@ in
         package = daemon;
         identifier = "com.example.daemon";
       };
+      prepared = prepareApp bundled;
     in
     runCommand "check-bundle-from-a-package-is-resolvable-with-get-exe" { } ''
-      if [ "${lib.getExe bundled}" != "${bundled}/bin/daemon" ]; then
-        echo "lib.getExe resolved to ${lib.getExe bundled}, expected ${bundled}/bin/daemon" >&2
+      if [ "${lib.getExe prepared.stabilized}" != "${prepared.stabilized}/bin/daemon" ]; then
+        echo "lib.getExe resolved to ${lib.getExe prepared.stabilized}, expected ${prepared.stabilized}/bin/daemon" >&2
         exit 1
       fi
-      [ -x "${lib.getExe bundled}" ]
+      if [ "$(readlink "${lib.getExe prepared.stabilized}")" != "${prepared.path}/bin/daemon" ]; then
+        echo "the profile's bin/daemon does not point into the install" >&2
+        exit 1
+      fi
       grep -q '<key>CFBundleShortVersionString</key><string>${lib.getVersion daemon}</string>' \
         "${bundled}/Applications/test-daemon.app/Contents/Info.plist"
       touch $out
@@ -1135,26 +1278,28 @@ in
 
   bundle-is-signed-under-its-identifier =
     let
-      bundled = mkAppBundle {
-        name = "Daemon";
-        identifier = "com.example.daemon";
-        executable = "${daemon}/bin/daemon";
-        mainProgram = "daemon";
+      installed = install {
+        arg = mkAppBundle {
+          name = "Daemon";
+          identifier = "com.example.daemon";
+          executable = "${daemon}/bin/daemon";
+          mainProgram = "daemon";
+        };
       };
     in
     runCommand "check-bundle-is-signed-under-its-identifier"
       {
-        nativeBuildInputs = [ rcodesign ];
+        nativeBuildInputs = checkTools;
       }
       ''
-        ${requiresIdentifier}
-        requiresIdentifier "${bundled}/Applications/Daemon.app" com.example.daemon
+        ${requiresIdentity}
+        requiresIdentity "${installed}/Applications/Daemon.app" com.example.daemon
 
-        if [ "$(readlink "${bundled}/bin/daemon")" != ../Applications/Daemon.app/Contents/MacOS/Daemon ]; then
+        if [ "$(readlink "${installed}/bin/daemon")" != ../Applications/Daemon.app/Contents/MacOS/Daemon ]; then
           echo "bin/daemon does not link into the bundle" >&2
           exit 1
         fi
-        [ -x "${bundled.mainExecutable}" ]
+        "${installed}/bin/daemon"
         touch $out
       '';
 
@@ -1172,8 +1317,8 @@ in
     runCommand "check-wrapper-is-seen-through-to-its-executable" { } ''
       # A wrapper script sealed as the bundle's main executable would make nix's
       # bash the responsible process, at a store path that moves whenever nixpkgs
-      # bumps bash. Compared before signing, which rewrites what it seals.
-      cmp "${bundled.unstabilized}/Applications/Wrapped.app/Contents/MacOS/Wrapped" "${daemon}/bin/daemon"
+      # bumps bash.
+      cmp "${bundled}/Applications/Wrapped.app/Contents/MacOS/Wrapped" "${daemon}/bin/daemon"
       touch $out
     '';
 
@@ -1209,4 +1354,184 @@ in
       ''
       + "/bin/relative";
   };
+
+  program-is-signed-under-its-name =
+    runCommand "check-program-is-signed-under-its-name"
+      {
+        nativeBuildInputs = installTools;
+      }
+      ''
+        ${requiresIdentity}
+        bash ${scripts}/sign-program.sh daemon ${daemon}/bin/daemon ${identity} "$PWD/libexec/daemon"
+        requiresIdentity "$PWD/libexec/daemon" daemon
+        if [ "$(stat -c %a "$PWD/libexec/daemon")" != 555 ]; then
+          echo "the signed program is writable" >&2
+          exit 1
+        fi
+        "$PWD/libexec/daemon"
+        touch $out
+      '';
+
+  program-refuses-a-script =
+    runCommand "check-program-refuses-a-script"
+      {
+        nativeBuildInputs = installTools;
+      }
+      ''
+        printf '#!/bin/sh\nexit 0\n' > script
+        if bash ${scripts}/sign-program.sh script "$PWD/script" ${identity} "$PWD/libexec/script" 2> stderr.log; then
+          echo "a script was signed, expected it to be refused" >&2
+          exit 1
+        fi
+        grep -qF "is not a Mach-O executable" stderr.log
+        touch $out
+      '';
+
+  # Drives the activation the nix-darwin module runs, against directories of its
+  # own. The package is laid out at a source path as long as the install path,
+  # since a store path of a length that fits a check's directories is not one a
+  # check can create.
+  activation-installs-copies-and-restarts =
+    runCommand "check-activation-installs-copies-and-restarts"
+      {
+        nativeBuildInputs = installTools;
+      }
+      ''
+        ${requiresIdentity}
+        set -euo pipefail
+        top=$PWD
+        mkdir -p "$top/s" "$top/r"
+        src="$top/s/aaaa-Demo"
+        dest="$top/r/bbbb-Demo"
+        cp -R ${plainPkg} "$src"
+        chmod -R u+w "$src"
+        mkdir manifest
+        bash ${scripts}/analyze.sh "$src" "$top/work" manifest/manifest.json > /dev/null
+
+        mkdir state
+        cp ${./launchctl-stub.sh} launchctl
+        chmod +x launchctl
+        export STUB_DIR=$top
+        export LAUNCHCTL=$top/launchctl SUDO=sudo CODESIGN=
+        user=$(id -un)
+        uid=$(id -u)
+
+        plan() {
+          jq -n --arg key "$1" --arg top "$top" --arg dest "$dest" --arg user "$user" \
+            --arg source ${daemon}/bin/daemon --argjson empty "''${2:-false}" '
+            {
+              key: $key,
+              installRoot: "\($top)/r",
+              applications: "\($top)/apps",
+              programRoot: "\($top)/libexec",
+              apps: (if $empty then [] else [{
+                manifest: "\($top)/manifest",
+                dest: $dest
+              }] end),
+              programs: (if $empty then [] else [{
+                name: "tool",
+                source: $source,
+                path: "\($top)/libexec/tool"
+              }] end),
+              jobs: (if $empty then [] else [
+                {label: "test.agent", domain: "gui", user: $user, needs: ["app:\($dest)"]},
+                {label: "test.home.agent", domain: "user", user: $user, needs: ["app:\($dest)", "program:other"]},
+                {label: "test.daemon", domain: "system", user: null, needs: ["program:tool"]},
+                {label: "test.oneshot", domain: "system", user: null, needs: ["program:tool"]},
+                {label: "test.unloaded", domain: "gui", user: $user, needs: ["app:\($dest)"]},
+                {label: "test.unrelated", domain: "system", user: null, needs: ["program:other"]}
+              ] end)
+            }' > plan.json
+        }
+        activate() {
+          : > launchctl.log
+          bash ${scripts}/activate.sh plan.json > activate.log
+        }
+
+        plan ${identity}
+        # Before the key exists, a program gets an unsigned copy at its path.
+        bash ${scripts}/bootstrap.sh plan.json > /dev/null
+        cmp "$top/libexec/tool" ${daemon}/bin/daemon
+
+        # As launchd has them once the generation's plists are loaded: the agent
+        # pointing into the app failed to start, since the install did not exist
+        # yet; the others started; the one-shot ran and finished.
+        echo stopped > state/test.agent
+        echo running > state/test.home.agent
+        echo running > state/test.daemon
+        echo stopped > state/test.oneshot
+        echo running > state/test.unrelated
+        activate
+        requiresIdentity "$dest/Applications/Demo.app" com.example.demo
+        requiresIdentity "$top/apps/Demo.app" com.example.demo
+        requiresIdentity "$top/libexec/tool" tool
+        # In its own domain, a running job that depends on something installed
+        # anew is restarted, and a stopped one is started only when an app it
+        # depends on was installed for the first time.
+        grep -qxF "kickstart gui/$uid/test.agent" <(sed 's/.* -- [^ ]* //' launchctl.log)
+        grep -qF "kickstart -k user/$uid/test.home.agent" launchctl.log
+        grep -qxF "kickstart -k system/test.daemon" launchctl.log
+        if grep -q "kickstart.*test\.\(oneshot\|unrelated\|unloaded\)" launchctl.log; then
+          echo "a job that does not need it was started or restarted:" >&2
+          cat launchctl.log >&2
+          exit 1
+        fi
+
+        # Nothing changed, so nothing is signed or restarted.
+        activate
+        if grep -q kickstart launchctl.log || grep -q -e installing -e copying -e signing activate.log; then
+          echo "an activation that changed nothing did work:" >&2
+          cat activate.log launchctl.log >&2
+          exit 1
+        fi
+
+        # A new key re-signs everything and restarts what runs it, but starts
+        # nothing: the install existed all along.
+        echo running > state/test.agent
+        echo stopped > state/test.home.agent
+        plan ${otherIdentity}
+        activate
+        got=$(designatedOf "$top/apps/Demo.app")
+        if [ "$got" != "$(requirementText com.example.demo "$(certificateHash ${otherIdentity})")" ]; then
+          echo "after the key changed, the copy decoded to: $got" >&2
+          exit 1
+        fi
+        got=$(designatedOf "$top/libexec/tool")
+        if [ "$got" != "$(requirementText tool "$(certificateHash ${otherIdentity})")" ]; then
+          echo "after the key changed, the program decoded to: $got" >&2
+          exit 1
+        fi
+        grep -qF "kickstart -k gui/$uid/test.agent" launchctl.log
+        grep -qxF "kickstart -k system/test.daemon" launchctl.log
+        if grep -q "kickstart.*test\.\(home\.agent\|oneshot\|unrelated\|unloaded\)" launchctl.log; then
+          echo "a stopped job was started for a re-signed install:" >&2
+          cat launchctl.log >&2
+          exit 1
+        fi
+
+        # Taken out of the configuration: the copy and the program go, the
+        # install stays while its manifest exists.
+        plan ${otherIdentity} true
+        activate
+        if [ -e "$top/apps/Demo.app" ] || [ -e "$top/libexec/tool" ]; then
+          echo "what was removed from the plan is still installed" >&2
+          exit 1
+        fi
+        [ -d "$dest" ]
+        rm -rf manifest
+        activate
+        if [ -e "$dest" ]; then
+          echo "the install outlived its manifest" >&2
+          exit 1
+        fi
+
+        # Without the key, activation fails rather than leaving things unsigned.
+        plan "$top/missing.pem"
+        if bash ${scripts}/activate.sh plan.json 2> stderr.log; then
+          echo "the activation succeeded without a key" >&2
+          exit 1
+        fi
+        grep -qF "missing or unreadable" stderr.log
+        touch $out
+      '';
 }

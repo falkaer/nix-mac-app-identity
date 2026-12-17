@@ -1,30 +1,16 @@
 #!/usr/bin/env bash
-# Usage: stabilize.sh <source> <out>
-#        stabilize.sh --emit-requirement <identifier> <file>
+# Usage: analyze.sh <source> <work> <manifest>
+#
+# Decides, at build time, everything about how <source> is installed and signed
+# outside the store, and refuses a package that cannot be given a stable
+# identity. <work> receives the copy the decisions are made on, laid out exactly
+# as install.sh lays out the installed one; <manifest> receives the decisions.
+# Nothing is signed here: the key that signs is not readable by builds.
 set -euo pipefail
-
-# Binary form of: designated => identifier "<id>"
-# magic(4) length(4) kind(4) opIdent(4) strlen(4) identifier padding
-emitRequirement() {
-  local LC_ALL=C
-  local identifier=$1 file=$2 len pad header="" padding="" word n
-  len=${#identifier}
-  pad=$(((4 - len % 4) % 4))
-  for word in $((0xfade0c00)) $((20 + len + pad)) 1 2 "$len"; do
-    header+=$(printf '\\0%03o\\0%03o\\0%03o\\0%03o' \
-      $((word >> 24 & 255)) $((word >> 16 & 255)) $((word >> 8 & 255)) $((word & 255)))
-  done
-  for ((n = 0; n < pad; n++)); do padding+='\0000'; done
-  printf '%b%s%b' "$header" "$identifier" "$padding" >"$file"
-}
-
-if [ "${1-}" = --emit-requirement ]; then
-  emitRequirement "$2" "$3"
-  exit 0
-fi
 
 source=$1
 out=$2
+manifest=$3
 allowUnsupported=${allowUnsupported:-}
 
 unsupported() {
@@ -41,7 +27,8 @@ rsync --archive --copy-unsafe-links "$source/" "$out/"
 chmod -R u+w "$out"
 
 # A second copy of a bundle executable outside the bundle is identified by its
-# own store path, so a grant made against the bundle does not reach it.
+# own path, so a grant made against the bundle does not reach it.
+links=()
 shopt -s nullglob
 for app in "$out"/Applications/*.app; do
   for exe in "$app"/Contents/MacOS/*; do
@@ -50,7 +37,9 @@ for app in "$out"/Applications/*.app; do
       { [ -f "$dup" ] && [ ! -L "$dup" ]; } || continue
       cmp -s "$exe" "$dup" || continue
       echo "bin/$(basename "$dup"): linking into $(basename "$app"), a second copy would keep its own identity"
-      ln -sf "../Applications/$(basename "$app")/Contents/MacOS/$(basename "$exe")" "$dup"
+      target="../Applications/$(basename "$app")/Contents/MacOS/$(basename "$exe")"
+      ln -sf "$target" "$dup"
+      links+=("$(jq -n --arg path "${dup#"$out/"}" --arg target "$target" '{path: $path, target: $target}')")
     done
   done
 done
@@ -182,9 +171,9 @@ if [ ${#apps[@]} -eq 0 ]; then
   unsupported "$source has no .app under Applications, so nothing here can be given an identity"
 fi
 
-# Decided before anything is rewritten: a bundle this does not sign, whether it
-# keeps a vendor signature or is passed through as unsupported, has to keep
-# every byte it came with.
+# Decided before anything else: a bundle this does not sign, whether it keeps a
+# vendor signature or is passed through as unsupported, has to keep every byte
+# it came with.
 declare -A mode=() identifier=()
 for app in "${apps[@]}"; do
   name=$(basename "$app")
@@ -226,8 +215,8 @@ for app in "${apps[@]}"; do
     echo "error: $name has no readable CFBundleIdentifier" >&2
     exit 1
   fi
-  # The rewrite below repoints the plist, but an identity that names a store
-  # path is the instability this exists to remove, not one to carry over.
+  # The install rewrites the plist, but an identity that names a store path is
+  # the instability this exists to remove, not one to carry over.
   if [[ $id == *"$source"* ]]; then
     echo "error: $name: CFBundleIdentifier names $source, so it cannot be a stable identity" >&2
     exit 1
@@ -236,7 +225,7 @@ for app in "${apps[@]}"; do
   mode[$app]=sign
 done
 
-# Looked up rather than read off the path: the output itself may be named
+# Looked up rather than read off the path: the copy itself may be named
 # <App>.app, so the first ".app/" in a path is not the bundle.
 appOf() {
   local app
@@ -254,29 +243,21 @@ leftAlone() {
   return 1
 }
 
-repoint() {
-  SOURCE=$source OUT=$out perl -0777 -pi -e 's/\Q$ENV{SOURCE}\E/$ENV{OUT}/g' "$1"
-  if grep -qaF "$source" "$1"; then
-    echo "error: $1 still names $source after the rewrite" >&2
-    exit 1
-  fi
-}
-
-# Binaries outside the bundle pointing to the old store path could execute the
-# unsigned original, and nothing re-signs them after a rewrite. A Mach-O inside
-# a bundle this signs is rebuilt by rcodesign afterwards, so it can be
-# rewritten, but it cannot grow, so the two paths have to match in length. Any
-# other binary file keeps whatever internal checksums it has and is left as it
-# is.
+# The install repoints every reference to the source to the install path,
+# which has the same length, so a Mach-O inside a bundle that gets signed
+# can be rewritten in place and is rebuilt by the signer afterwards. Binaries
+# outside a bundle pointing to the source could execute the unsigned original,
+# and nothing signs them after a rewrite. Any other binary file keeps whatever
+# internal checksums it has and is left as it is.
+rewrite=()
 escapes=""
-unrewritable=""
 sealedOnly=""
 while IFS= read -r -d "" f; do
   app=$(appOf "$f" || true)
   if leftAlone "$f"; then
     continue
   elif grep -qI "" "$f"; then
-    repoint "$f"
+    rewrite+=("${f#"$out/"}")
   elif [ -z "$app" ]; then
     escapes="$escapes  $f
 "
@@ -285,11 +266,8 @@ while IFS= read -r -d "" f; do
   elif notResigned "$app" "$f"; then
     sealedOnly="$sealedOnly  $f
 "
-  elif [ ${#source} -eq ${#out} ]; then
-    repoint "$f"
   else
-    unrewritable="$unrewritable  $f
-"
+    rewrite+=("${f#"$out/"}")
   fi
 done < <(grep -rlaZF "$source" "$out" 2>/dev/null || true)
 
@@ -300,12 +278,6 @@ if [ -n "$escapes" ]; then
   printf '%s' "$escapes" >&2
   failed=1
 fi
-if [ -n "$unrewritable" ]; then
-  echo "error: these binaries name $source, which cannot be rewritten in place to $out" >&2
-  echo "because the two differ in length:" >&2
-  printf '%s' "$unrewritable" >&2
-  failed=1
-fi
 if [ -n "$sealedOnly" ]; then
   echo "error: these binaries name $source but sit where rcodesign seals without signing," >&2
   echo "so a rewrite would leave a signature their bytes no longer match:" >&2
@@ -314,39 +286,34 @@ if [ -n "$sealedOnly" ]; then
 fi
 [ -z "$failed" ] || exit 1
 
+appEntries=()
 for app in "${apps[@]}"; do
   name=$(basename "$app")
-
+  executables=()
   case ${mode[$app]} in
   vendor)
     echo "$name: keeping the vendor signature, its requirement is already stable"
-    continue
     ;;
-  unsupported)
-    continue
+  sign)
+    # A wrapper in Contents/MacOS execs a sibling, and the kernel holds that
+    # sibling, so every Mach-O there needs the bundle's identity.
+    scanMacOS "$app"
+    echo "$name: to be signed as \"${identifier[$app]}\""
     ;;
   esac
-  id=${identifier[$app]}
-
-  emitRequirement "$id" requirement.bin
-  echo "$name: signing as \"$id\""
-  # A wrapper in Contents/MacOS execs a sibling, and the kernel holds that
-  # sibling, so every Mach-O there needs the bundle's identity. Nested
-  # Mach-Os inherit neither identifier nor requirement from the main scope.
-  scanMacOS "$app"
-  scoped=()
-  for exe in "${executables[@]}"; do
-    scoped+=(--binary-identifier "$exe:$id" --code-requirements-file "$exe:$PWD/requirement.bin")
-  done
-  rcodesign sign --binary-identifier "$id" --code-requirements-file requirement.bin "${scoped[@]}" "$app"
-
-  for exe in "${executables[@]}"; do
-    rcodesign print-signature-info "$app/$exe" >signed.yaml
-    requirement=$(sed -n "s/^ *- 'designated([0-9]*): [0-9]*: \(.*\);'$/\1/p" signed.yaml | head -1)
-    if [ "$requirement" != "identifier \"$id\"" ]; then
-      echo "error: $name/$exe came out under the requirement ${requirement:-<none>}," >&2
-      echo "not one naming \"$id\"" >&2
-      exit 1
-    fi
-  done
+  appEntries+=("$(
+    jq -n \
+      --arg path "${app#"$out/"}" \
+      --arg mode "${mode[$app]}" \
+      --arg identifier "${identifier[$app]-}" \
+      --args '{path: $path, mode: $mode, identifier: $identifier, executables: $ARGS.positional}' \
+      "${executables[@]}"
+  )")
 done
+
+jq -n \
+  --arg source "$source" \
+  --argjson links "$(printf '%s\n' "${links[@]}" | jq -s 'map(select(. != null))')" \
+  --argjson rewrite "$(printf '%s\0' "${rewrite[@]}" | jq -Rs 'split("\u0000") | map(select(. != ""))')" \
+  --argjson apps "$(printf '%s\n' "${appEntries[@]}" | jq -s 'map(select(. != null))')" \
+  '{source: $source, links: $links, rewrite: $rewrite, apps: $apps}' >"$manifest"

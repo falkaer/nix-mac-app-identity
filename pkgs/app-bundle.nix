@@ -2,7 +2,6 @@
   lib,
   cctools,
   runCommand,
-  stabilizeApp,
 }:
 
 {
@@ -40,29 +39,22 @@ let
   appName = if name != null then name else derived.name;
   program = if mainProgram != null then mainProgram else derived.mainProgram;
 
-  bundle =
-    runCommand "${appName}.app"
-      {
-        inherit identifier;
-        inherit (derived) executable;
-        version = if version != null then version else derived.version;
-        inherit appName;
-        mainProgram = program;
-        showInDock = lib.optionalString showInDock "1";
-        icon = lib.optionalString (icon != null) "${icon}";
-        nativeBuildInputs = [ cctools ];
-        meta = {
-          description = "${appName} as an application bundle";
-          mainProgram = program;
-        };
-      }
-      ''
-        bash ${../scripts/mk-bundle.sh} "$out"
-      '';
-
-  stabilized = stabilizeApp bundle;
 in
-stabilized
-// {
-  mainExecutable = "${stabilized}/Applications/${appName}.app/Contents/MacOS/${appName}";
-}
+runCommand "${appName}.app"
+  {
+    inherit identifier;
+    inherit (derived) executable;
+    version = if version != null then version else derived.version;
+    inherit appName;
+    mainProgram = program;
+    showInDock = lib.optionalString showInDock "1";
+    icon = lib.optionalString (icon != null) "${icon}";
+    nativeBuildInputs = [ cctools ];
+    meta = {
+      description = "${appName} as an application bundle";
+      mainProgram = program;
+    };
+  }
+  ''
+    bash ${../scripts/mk-bundle.sh} "$out"
+  ''

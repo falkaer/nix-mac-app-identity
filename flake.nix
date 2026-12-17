@@ -13,16 +13,18 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      overlays.default = final: _: import ./. { pkgs = final; };
+      overlays.default = final: _: { inherit (import ./. { pkgs = final; }) mkAppBundle; };
 
       checks = forAllSystems (
         pkgs:
         let
           appIdentity = import ./. { inherit pkgs; };
         in
-        pkgs.callPackages ./tests appIdentity
+        pkgs.callPackages ./tests {
+          inherit (appIdentity) activation mkAppBundle prepareApp;
+        }
         // pkgs.callPackages ./tests/modules.nix {
-          inherit (appIdentity) stabilizeApp;
+          inherit appIdentity;
           pkgsLinux = nixpkgs.legacyPackages.x86_64-linux;
         }
       );

@@ -1,28 +1,35 @@
-{ config, lib, ... }:
+args@{
+  lib,
+  pkgs,
+  ...
+}:
 
 let
-  path = [
-    "targets"
-    "darwin"
-    "appIdentity"
-  ];
-  cfg = lib.getAttrFromPath path config;
+  # Passed by home-manager's nix-darwin module; absent in a standalone setup.
+  osConfig = args.osConfig or null;
+  # Imported here rather than taken from pkgs so that the module works without
+  # the overlay applied.
+  appIdentity = import ../default.nix { inherit pkgs; };
 in
 {
-  imports = [ (import ./options.nix path) ];
+  config = {
+    lib.appIdentity = {
+      inherit (appIdentity) app program mkAppBundle;
+    };
 
-  config = lib.mkIf (cfg.apps != [ ]) {
+    # The signing happens in the nix-darwin activation, which finds what to sign
+    # in this configuration's generation.
     assertions = [
       {
-        assertion = config.targets.darwin.copyApps.enable || config.targets.darwin.linkApps.enable;
+        assertion = lib.hasAttrByPath [ "system" "appIdentity" "keyFile" ] (
+          if osConfig == null then { } else osConfig
+        );
         message = ''
-          targets.darwin.appIdentity needs home-manager to install applications,
-          but both targets.darwin.copyApps and targets.darwin.linkApps are
-          disabled.
+          lib.appIdentity is signed during the nix-darwin activation, but the
+          nix-darwin module of nix-mac-app-identity is not imported into the
+          system configuration this home configuration belongs to.
         '';
       }
     ];
-
-    home.packages = cfg.stabilized;
   };
 }
